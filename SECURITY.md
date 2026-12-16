@@ -7,7 +7,8 @@ sandbox for the parser. Use archives you trust and folders you intentionally aut
 
 AES keys are held in process memory rather than saved by the server. Your MCP client may retain tool
 arguments in conversation history. Supply only keys and assets you are authorized to use. The server
-does not download keys, game content or native libraries.
+does not download keys, game content or native libraries, and disables implicit network/write/external-scan
+paths in integrated CUE4Parse providers.
 
 ## Static `inputRoots` vs. opt-in `trustSavedGameRoots`
 
@@ -27,7 +28,7 @@ does not download keys, game content or native libraries.
   checkpoints: before executing a session tool call, after acquiring the session-creation lock and before
   publishing a queued session, and before starting or processing each item in a background export job. Saving
   edits to FModel's `AppSettings.json` (for example removing a saved game or explicit mapping) revokes access
-  and closes affected sessions at the next checkpoint unless the path is still covered by another active
+  and closes affected sessions (including sessions whose `overlayDirectories` are no longer allowed) at the next checkpoint unless the path is still covered by another active
   authorization rule (such as static `inputRoots`, a remaining parent or mappings cache directory in the same
   settings file, or another configured settings file); an already-running single call or export item is not
   interrupted mid-operation. Editing the MCP server's own `config.json` (`trustSavedGameRoots`, `inputRoots`,
@@ -37,7 +38,7 @@ does not download keys, game content or native libraries.
   responses or copying them into MCP configuration, and both the server and Windows PowerShell installer
   sanitize malformed JSON errors so raw `AppSettings.json` contents are not printed. Note that
   `fmodel_list_saved_games` returns configured `settingsPaths` and `fmodel_capabilities` returns
-  `effectiveInputRoots` (including dynamic roots when `trustSavedGameRoots=true`), making those configured
+  `configuredSettingsCount` plus `effectiveInputRoots` (including dynamic roots when `trustSavedGameRoots=true`), making those configured
   local paths visible to the connected MCP client.
 
 Please report exploitable defects through GitHub's private vulnerability reporting feature when

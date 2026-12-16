@@ -19,21 +19,25 @@ namespace FModel.Mcp;
 public sealed partial class FModelService
 {
     public Task<object> Search(string id, string query, string prefix, string extension, string archive, bool packagesOnly, int offset, int limit, CancellationToken ct) => InSession(id, s =>
-        Paginate(s.Files.Where(f => Contains(f.Path, query) && Prefix(f.Path, prefix) &&
+    {
+        var comparison = PathComparison(s);
+        return Paginate(s.Files.Where(f => Contains(f.Path, query) && Prefix(f.Path, prefix, comparison) &&
             (string.IsNullOrWhiteSpace(extension) || f.Extension.Equals(extension.TrimStart('.'), StringComparison.OrdinalIgnoreCase)) &&
             (string.IsNullOrWhiteSpace(archive) || (f as VfsEntry)?.Vfs.Name.Equals(archive, StringComparison.OrdinalIgnoreCase) == true) &&
-            (!packagesOnly || f.IsUePackage)).Select(Info).ToArray(), offset, limit), ct);
+            (!packagesOnly || f.IsUePackage)).Select(Info).ToArray(), offset, limit);
+    }, ct);
 
     public Task<object> Browse(string id, string path, int offset, int limit, CancellationToken ct) => InSession(id, s =>
     {
+        var comparison = PathComparison(s);
         var prefix = path.Replace('\\', '/').Trim('/');
         if (prefix.Length > 0) prefix += '/';
-        var folders = new SortedDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var folders = new SortedDictionary<string, int>(s.Provider.PathComparer);
         var files = new List<AssetInfo>();
         foreach (var f in s.Files)
         {
             ct.ThrowIfCancellationRequested();
-            if (!f.Path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!f.Path.StartsWith(prefix, comparison)) continue;
             var remainder = f.Path[prefix.Length..];
             var slash = remainder.IndexOf('/');
             if (slash < 0) files.Add(Info(f));
@@ -116,24 +120,49 @@ public sealed partial class FModelService
         ValidatePage(offset, limit);
         return section.ToLowerInvariant() switch
         {
-            "summary" => new { package.Name, package.CanDeserialize, package.IsFullyLoaded, exportCount = package.ExportMapLength,
-                importCount = package.ImportMapLength, nameCount = package.NameMap.Length, summary = ToJson(package.Summary) },
+            "summary" => new
+            {
+                package.Name,
+                package.CanDeserialize,
+                package.IsFullyLoaded,
+                exportCount = package.ExportMapLength,
+                importCount = package is IoPackage ioSummary ? ioSummary.AllRealmsImportCount : package.ImportMapLength,
+                baseRealmImportCount = package.ImportMapLength,
+                hasOptionalSegment = package is IoPackage { HasOptionalSegment: true },
+                optionalSegmentExportCount = package is IoPackage ioOptExp ? ioOptExp.OptionalSegmentExportCount : 0,
+                optionalSegmentImportCount = package is IoPackage ioOptImp ? ioOptImp.AllRealmsImportCount - ioOptImp.ImportMapLength : 0,
+                nameCount = package.NameMap.Length,
+                summary = ToJson(package.Summary)
+            },
             "exports" => new Page<object>(Enumerable.Range(offset, Math.Max(0, Math.Min(limit, package.ExportMapLength - offset))).Select(i =>
             {
                 ct.ThrowIfCancellationRequested();
                 var obj = package.ResolvePackageIndex(new FPackageIndex(package, i + 1));
                 return (object)new { index = i, name = obj?.Name.Text, type = obj?.Class?.Name.Text, path = obj?.GetPathName() };
             }).ToArray(), offset, package.ExportMapLength, (long)offset + limit < package.ExportMapLength ? offset + limit : null),
-            "imports" => new Page<object>(Enumerable.Range(offset, Math.Max(0, Math.Min(limit, package.ImportMapLength - offset))).Select(i =>
-            {
-                ct.ThrowIfCancellationRequested();
-                var obj = package.ResolvePackageIndex(new FPackageIndex(package, -i - 1));
-                return (object)new { index = i, name = obj?.Name.Text, type = obj?.Class?.Name.Text, path = obj?.GetPathName(), resolved = obj is not null };
-            }).ToArray(), offset, package.ImportMapLength, (long)offset + limit < package.ImportMapLength ? offset + limit : null),
+            "imports" => BuildPackageImportsPage(package, offset, limit, ct),
             "names" => Paginate(package.NameMap.Select(n => n.Name).ToArray(), offset, limit),
             _ => throw new ArgumentException("section must be summary, exports, imports or names.")
         };
     }, ct);
+
+    private static Page<object> BuildPackageImportsPage(IPackage package, int offset, int limit, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var total = package is IoPackage ioTotal ? ioTotal.AllRealmsImportCount : package.ImportMapLength;
+        var count = Math.Max(0, Math.Min(limit, total - offset));
+        var items = new object[count];
+        for (var idx = 0; idx < count; idx++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var logicalIndex = offset + idx;
+            var obj = package is IoPackage ioPkg
+                ? ioPkg.ResolveAllRealmImport(logicalIndex)
+                : package.ResolvePackageIndex(new FPackageIndex(package, -logicalIndex - 1));
+            items[idx] = new { index = logicalIndex, name = obj?.Name.Text, type = obj?.Class?.Name.Text, path = obj?.GetPathName(), resolved = obj is not null };
+        }
+        return new Page<object>(items, offset, total, (long)offset + limit < total ? offset + limit : null);
+    }
 
     public Task<object> Properties(string id, string path, string? objectName, int exportIndex, string? pointer, int offset, int limit, CancellationToken ct) => InSession(id, s =>
     {
@@ -151,17 +180,25 @@ public sealed partial class FModelService
         if (direction.Equals("referencers", StringComparison.OrdinalIgnoreCase))
         {
             if (f is not FIoStoreEntry) throw new NotSupportedException("Referencers are available for IoStore packages only. PAK/loose packages expose outgoing imports with direction=dependencies.");
-            return new { source = "IoStore container import metadata", completeSoftReferenceGraph = false,
-                data = Paginate(s.Provider.ScanForPackageRefs(f).DistinctBy(r => r.Path).OrderBy(r => r.Path).Select(Info).ToArray(), offset, limit) };
+            return new { source = "IoStore container import metadata (including optional segments)", completeSoftReferenceGraph = false,
+                data = Paginate(s.Provider.ScanForPackageRefs(f, ct).DistinctBy(r => r.Path).OrderBy(r => r.Path).Select(Info).ToArray(), offset, limit) };
         }
         if (!direction.Equals("dependencies", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("direction must be dependencies or referencers.");
         var package = LoadPackage(s, path);
-        var references = Enumerable.Range(0, package.ImportMapLength).Select(i =>
+        var ioPackage = package as IoPackage;
+        var totalImports = ioPackage is not null ? ioPackage.AllRealmsImportCount : package.ImportMapLength;
+        var refSet = new HashSet<string>();
+        for (var i = 0; i < totalImports; i++)
         {
             ct.ThrowIfCancellationRequested();
-            return package.ResolvePackageIndex(new FPackageIndex(package, -i - 1))?.GetPathName();
-        }).Where(p => p is not null).Distinct().Order().ToArray();
-        return new { source = "package imports", completeSoftReferenceGraph = false, data = Paginate(references, offset, limit) };
+            var obj = ioPackage is not null
+                ? ioPackage.ResolveAllRealmImport(i)
+                : package.ResolvePackageIndex(new FPackageIndex(package, -i - 1));
+            if (obj?.GetPathName() is { } p)
+                refSet.Add(p);
+        }
+        var references = refSet.Order().ToArray();
+        return new { source = ioPackage is not null ? "package imports (all realms including optional segments)" : "package imports", completeSoftReferenceGraph = false, data = Paginate(references, offset, limit) };
     }, ct);
 
     public Task<object> LoadRegistry(string id, string path, CancellationToken ct) => InSession(id, s =>
@@ -212,19 +249,65 @@ public sealed partial class FModelService
         return new TexturePreview(bytes, resized?.Width ?? bitmap.Width, resized?.Height ?? bitmap.Height, texture.Format.ToString());
     }, ct);
 
+    private sealed record CompareFileEntry(AssetInfo Info, string SourceId);
+
+    private static string ResolveSourceId(GameSession s, GameFile f)
+    {
+        string? physical = f switch
+        {
+            VfsEntry v => v.Vfs.Path,
+            OsGameFile o => o.ActualFile.FullName,
+            _ => null
+        };
+        if (string.IsNullOrEmpty(physical) || !IsValidAbsolutePath(physical))
+            return $"virtual:{(f as VfsEntry)?.Vfs.Name ?? string.Empty}:{f.Path}";
+
+        for (var i = 0; i < s.OverlayDirectories.Length; i++)
+        {
+            if (PathPolicy.IsWithin(s.OverlayDirectories[i], physical))
+            {
+                var rel = Path.GetRelativePath(s.OverlayDirectories[i], physical).Replace('\\', '/');
+                return $"overlay[{i}]:{PathPolicy.NormalizeDirectoryPath(s.OverlayDirectories[i])}:{rel}";
+            }
+        }
+        if (PathPolicy.IsWithin(s.Directory, physical))
+        {
+            var rel = Path.GetRelativePath(s.Directory, physical).Replace('\\', '/');
+            return $"base:{rel}";
+        }
+        return $"ext:{physical}";
+    }
+
     public async Task<object> CompareSessions(string leftId, string rightId, string prefix, int offset, int limit, CancellationToken ct)
     {
-        var left = (AssetInfo[])await InSession(leftId, s => s.Files.Where(f => Prefix(f.Path, prefix)).Select(Info).ToArray(), ct);
-        var right = (AssetInfo[])await InSession(rightId, s => s.Files.Where(f => Prefix(f.Path, prefix)).Select(Info).ToArray(), ct);
-        var a = left.ToDictionary(f => f.Path, StringComparer.OrdinalIgnoreCase);
-        var b = right.ToDictionary(f => f.Path, StringComparer.OrdinalIgnoreCase);
-        var differences = a.Keys.Union(b.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).Select(path =>
+        var leftData = ((CompareFileEntry[] Entries, bool CaseSensitive))await InSession(leftId, s =>
+            (s.Files.Where(f => Prefix(f.Path, prefix, PathComparison(s))).Select(f => new CompareFileEntry(Info(f), ResolveSourceId(s, f))).ToArray(),
+             ReferenceEquals(s.Provider.PathComparer, StringComparer.Ordinal)), ct);
+        var rightData = ((CompareFileEntry[] Entries, bool CaseSensitive))await InSession(rightId, s =>
+            (s.Files.Where(f => Prefix(f.Path, prefix, PathComparison(s))).Select(f => new CompareFileEntry(Info(f), ResolveSourceId(s, f))).ToArray(),
+             ReferenceEquals(s.Provider.PathComparer, StringComparer.Ordinal)), ct);
+
+        var pathComparer = (leftData.CaseSensitive || rightData.CaseSensitive)
+            ? StringComparer.Ordinal
+            : StringComparer.OrdinalIgnoreCase;
+        var sourceComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        var a = new Dictionary<string, CompareFileEntry>(pathComparer);
+        foreach (var entry in leftData.Entries) a[entry.Info.Path] = entry;
+        var b = new Dictionary<string, CompareFileEntry>(pathComparer);
+        foreach (var entry in rightData.Entries) b[entry.Info.Path] = entry;
+
+        var differences = a.Keys.Union(b.Keys, pathComparer).Order(pathComparer).Select(path =>
         {
             a.TryGetValue(path, out var old); b.TryGetValue(path, out var current);
-            var change = old is null ? "added" : current is null ? "removed" : old.Size != current.Size || old.Compression != current.Compression || old.Encrypted != current.Encrypted ? "metadata_changed" : null;
-            return new { path, change, before = old, after = current };
+            var change = old is null ? "added"
+                : current is null ? "removed"
+                : old.Info.Size != current.Info.Size || old.Info.Compression != current.Info.Compression || old.Info.Encrypted != current.Info.Encrypted ? "metadata_changed"
+                : !string.Equals(old.Info.Archive, current.Info.Archive, StringComparison.OrdinalIgnoreCase) || !string.Equals(old.SourceId, current.SourceId, sourceComparison) ? "archive_changed"
+                : null;
+            return new { path, change, before = old?.Info, after = current?.Info };
         }).Where(d => d.change is not null).ToArray();
-        return new { comparison = "metadata_only", note = "Equal size/metadata does not prove equal content. Use fmodel_asset_info with hash=true to verify individual files.", data = Paginate(differences, offset, limit) };
+        return new { comparison = "metadata_only", note = "Equal size/metadata from the same source does not prove equal content; base files compare by relative layout under directory while overlay files include the normalized overlay root path, so switching overlay directories reports archive_changed even when filenames and sizes match. Use fmodel_asset_info with hash=true to verify individual files.", data = Paginate(differences, offset, limit) };
     }
 
     private IPackage LoadPackage(GameSession s, string path)
@@ -240,10 +323,13 @@ public sealed partial class FModelService
         if (exportIndex < 0 || exportIndex >= package.ExportMapLength) throw new ArgumentException("exportIndex is outside the package. List exports first.");
         return package.GetExport(exportIndex) ?? throw new KeyNotFoundException("Export not found.");
     }
-    private static bool Prefix(string path, string prefix)
+    internal static StringComparison PathComparison(GameSession s) =>
+        ReferenceEquals(s.Provider.PathComparer, StringComparer.Ordinal) ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+
+    private static bool Prefix(string path, string prefix, StringComparison comparison = StringComparison.OrdinalIgnoreCase)
     {
         prefix = prefix.Replace('\\', '/').Trim('/');
-        return prefix.Length == 0 || path.Equals(prefix, StringComparison.OrdinalIgnoreCase) || path.StartsWith(prefix + '/', StringComparison.OrdinalIgnoreCase);
+        return prefix.Length == 0 || path.Equals(prefix, comparison) || path.StartsWith(prefix + '/', comparison);
     }
     internal static JToken ToJson(object value) => JToken.Parse(JsonConvert.SerializeObject(value, Formatting.None));
     internal static JToken JsonPointer(JToken token, string pointer)

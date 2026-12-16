@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $dependencyRoot = Join-Path $repoRoot 'CUE4Parse'
 $revision = '90b49aa7e6e350efc5cc031fff69d8d06fbf9592'
-$integrationProfile = 'upstream'
+$integrationProfile = 'local-enhancements'
 $expectedStamp = "$revision`:$integrationProfile"
 $extractedStamp = "$revision`:extracted"
 $pendingStamp = "$revision`:$integrationProfile`:pending"
@@ -59,7 +59,7 @@ if (!$csprojText.Contains('Include="Microsoft.Bcl.Memory"') -or !$packagesPropsT
     throw "Unsupported CUE4Parse revision: expected native Microsoft.Bcl.Memory 11.0.0 package reference in CUE4Parse.csproj and Directory.Packages.props."
 }
 
-# Stage all source integrations in memory, verify every anchor and marker, and write only after all checks succeed.
+# Stage all source integrations in memory, verify every anchor and post-condition, and write only after all checks succeed.
 $pendingContents = @{}
 $dirtyFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 
@@ -87,6 +87,15 @@ function Add-StagedIntegration([string]$RelativePath, [string]$Marker, [string]$
     $pendingContents[$RelativePath] = $updated
     $null = $dirtyFiles.Add($RelativePath)
 }
+
+function Assert-StagedContains([string]$RelativePath, [string]$RequiredFragment) {
+    $content = Get-StagedContent $RelativePath
+    if (!$content.Contains($RequiredFragment)) {
+        throw "Integration verification failed: expected fragment missing in $RelativePath."
+    }
+}
+
+# --- Upstream PR Integrations ---
 
 # 1. Conversion output path validation callback.
 $sessionPath = 'CUE4Parse-Conversion/ExportSession.cs'
@@ -1756,19 +1765,8 @@ $postMountReplacement = @'
 
             if (unmountedAny)
             {
-                // MCP upstream consistency integration: rebuild Files after PostMount unmounts archives so stale entries cannot linger.
-                var preserved = new Dictionary<string, GameFile>(PathComparer);
-                foreach (var (path, file) in Files)
-                    if (file is StreamedGameFile or OsGameFile)
-                        preserved.TryAdd(path, file);
-                Files.Clear();
-                if (preserved.Count > 0)
-                    Files.AddFiles(preserved);
-                foreach (var mounted in _mountedVfs.Keys.OrderBy(r => r.ReadOrder))
-                {
-                    var io = mounted as IoStoreReader;
-                    Files.AddFiles(mounted.Files, mounted.ReadOrder, io?.PackageIdIndex, io?.OptionalSegmentPackageIdIndex);
-                }
+                // MCP local-enhancements consistency integration: rebuild Files after PostMount while preserving non-VFS and loose overlay layer priorities.
+                Files.RebuildForMountedVfs(_mountedVfs.Keys);
             }
 
             RefreshRequiredKeys();
@@ -1810,27 +1808,1178 @@ $postMountReplacement = @'
             RefreshRequiredKeys();
         }
 '@.Replace("`r`n", "`n")
-Add-StagedIntegration $vfsProviderPath 'MCP upstream consistency integration: rebuild Files after PostMount unmounts archives' $postMountAnchor $postMountReplacement
+Add-StagedIntegration $vfsProviderPath 'MCP local-enhancements consistency integration: rebuild Files after PostMount' $postMountAnchor $postMountReplacement
+
+# --- Local-Enhancements Integrations (Overlays, Atomic PackageId Ordering, Deterministic Localization, Explicit/Resettable ProjectName, Full INI Reset & Optional Realm Imports) ---
+
+# 8. Explicit/resettable ProjectName, resettable GameDisplayName, and full ResetAndReloadIniConfigs on AbstractFileProvider.
+$abstractProviderPath = 'CUE4Parse/FileProvider/AbstractFileProvider.cs'
+$gameDisplayAnchor = @'
+        public string? GameDisplayName
+        {
+            get
+            {
+                if (string.IsNullOrEmpty(field))
+                {
+                    var inst = new List<InstructionToken>();
+                    // account for android projects that may not set the display title
+                    DefaultEngine.FindPropertyInstructions("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "ApplicationDisplayName", inst);
+                    if (inst.Count > 0 && !string.IsNullOrWhiteSpace(inst[0].Value))
+                    {
+                        field = inst[0].Value;
+                    }
+
+                    if (string.IsNullOrEmpty(field))
+                    {
+                        DefaultGame.FindPropertyInstructions("/Script/EngineSettings.GeneralProjectSettings", "ProjectDisplayedTitle", inst);
+                        if (inst.Count > 0)
+                        {
+                            var projectMatch = Regex.Match(inst[0].Value, "^(?:NSLOCTEXT\\(\".*\", \".*\", \"(?'target'.*)\"\\)|(?:INVTEXT\\(\"(?'target'.*)\"\\))|(?'target'.*))$", RegexOptions.Singleline);
+                            if (projectMatch.Groups.TryGetValue("target", out var g))
+                            {
+                                if (g.Value.StartsWith("LOCTABLE(\"/Game/"))
+                                {
+                                    var stringTablePath = g.Value.SubstringAfter("LOCTABLE(\"").SubstringBeforeLast("\",");
+
+                                    if (UStringTable.TryGet(this, stringTablePath, out var stringTable))
+                                    {
+                                        var keyName = g.Value.SubstringAfterLast(", \"").SubstringBeforeLast("\")"); // LOCTABLE("/Game/Narrative/LocalisedStrings/UI_Strings.UI_Strings", "23138_ui_pc_game_name_titlebar")
+                                        var stringTableEntry = stringTable.StringTable.KeysToEntries;
+                                        if (stringTableEntry.TryGetValue(keyName, out var value))
+                                        {
+                                            field = value;
+                                        }
+                                    }
+                                }
+                                else if (!string.IsNullOrWhiteSpace(g.Value) && g.Value != "{GameName}")
+                                {
+                                    field = g.Value;
+                                }
+                                else
+                                {
+                                    inst.Clear();
+                                    DefaultGame.FindPropertyInstructions("/Script/EngineSettings.GeneralProjectSettings", "ProjectName", inst);
+                                    if (inst.Count > 0) field = inst[0].Value;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            DefaultGame.FindPropertyInstructions("/Script/EngineSettings.GeneralProjectSettings", "ProjectName", inst);
+                            if (inst.Count > 0) field = inst[0].Value;
+                        }
+                    }
+                }
+
+                if (Versions.Game is GAME_Back4Blood)
+                    field = "Back 4 Blood"; // They left is as LDTEXT("TEXT_UI_GameTitle")
+
+                return field;
+            }
+        }
+
+        public string ProjectName
+        {
+            get
+            {
+                if (string.IsNullOrEmpty(field))
+                {
+                    if (Files.Keys.FirstOrDefault(it => it.EndsWith(".uproject", StringComparison.OrdinalIgnoreCase)) is not { } t)
+                    {
+                        t = Files.Keys.FirstOrDefault(
+                            it => !it.StartsWith('/') && it.Contains('/') &&
+                                  !it.SubstringBefore('/').EndsWith("Engine", StringComparison.OrdinalIgnoreCase)) ?? string.Empty;
+                    }
+
+                    field = t.SubstringBefore('/');
+                    if (PathComparer.Equals(field, "MidnightSuns"))
+                        field = "CodaGame";
+                }
+                return field;
+            }
+        }
+'@.Replace("`r`n", "`n")
+$gameDisplayReplacement = @'
+        private string? _gameDisplayName;
+        public string? GameDisplayName
+        {
+            get
+            {
+                if (string.IsNullOrEmpty(_gameDisplayName))
+                {
+                    var inst = new List<InstructionToken>();
+                    // account for android projects that may not set the display title
+                    DefaultEngine.FindPropertyInstructions("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "ApplicationDisplayName", inst);
+                    if (inst.Count > 0 && !string.IsNullOrWhiteSpace(inst[0].Value))
+                    {
+                        _gameDisplayName = inst[0].Value;
+                    }
+
+                    if (string.IsNullOrEmpty(_gameDisplayName))
+                    {
+                        DefaultGame.FindPropertyInstructions("/Script/EngineSettings.GeneralProjectSettings", "ProjectDisplayedTitle", inst);
+                        if (inst.Count > 0)
+                        {
+                            var projectMatch = Regex.Match(inst[0].Value, "^(?:NSLOCTEXT\\(\".*\", \".*\", \"(?'target'.*)\"\\)|(?:INVTEXT\\(\"(?'target'.*)\"\\))|(?'target'.*))$", RegexOptions.Singleline);
+                            if (projectMatch.Groups.TryGetValue("target", out var g))
+                            {
+                                if (g.Value.StartsWith("LOCTABLE(\"/Game/"))
+                                {
+                                    var stringTablePath = g.Value.SubstringAfter("LOCTABLE(\"").SubstringBeforeLast("\",");
+
+                                    if (UStringTable.TryGet(this, stringTablePath, out var stringTable))
+                                    {
+                                        var keyName = g.Value.SubstringAfterLast(", \"").SubstringBeforeLast("\")"); // LOCTABLE("/Game/Narrative/LocalisedStrings/UI_Strings.UI_Strings", "23138_ui_pc_game_name_titlebar")
+                                        var stringTableEntry = stringTable.StringTable.KeysToEntries;
+                                        if (stringTableEntry.TryGetValue(keyName, out var value))
+                                        {
+                                            _gameDisplayName = value;
+                                        }
+                                    }
+                                }
+                                else if (!string.IsNullOrWhiteSpace(g.Value) && g.Value != "{GameName}")
+                                {
+                                    _gameDisplayName = g.Value;
+                                }
+                                else
+                                {
+                                    inst.Clear();
+                                    DefaultGame.FindPropertyInstructions("/Script/EngineSettings.GeneralProjectSettings", "ProjectName", inst);
+                                    if (inst.Count > 0) _gameDisplayName = inst[0].Value;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            DefaultGame.FindPropertyInstructions("/Script/EngineSettings.GeneralProjectSettings", "ProjectName", inst);
+                            if (inst.Count > 0) _gameDisplayName = inst[0].Value;
+                        }
+                    }
+                }
+
+                if (Versions.Game is GAME_Back4Blood)
+                    _gameDisplayName = "Back 4 Blood"; // They left is as LDTEXT("TEXT_UI_GameTitle")
+
+                return _gameDisplayName;
+            }
+        }
+
+        private static readonly string[] _iniControlledVersionKeys =
+        [
+            "StripAdditiveRefPose",
+            "StaticMesh.KeepMobileMinLODSettingOnDesktop",
+            "SkeletalMesh.KeepMobileMinLODSettingOnDesktop"
+        ];
+
+        public string? ExplicitProjectName { get; set; }
+        private string? _projectName;
+        public void ResetProjectName() => _projectName = null;
+
+        public bool ResetAndReloadIniConfigs(IReadOnlyDictionary<string, bool>? initialIniVersionDefaults = null)
+        {
+            DefaultGame.Sections.Clear();
+            DefaultGame.EncryptionKeyGuid = null;
+            DefaultEngine.Sections.Clear();
+            DefaultEngine.EncryptionKeyGuid = null;
+            DefaultLightUnit = ELightUnits.Unitless;
+            _gameDisplayName = null;
+            Internationalization.Reset();
+            foreach (var key in _iniControlledVersionKeys)
+            {
+                Versions[key] = initialIniVersionDefaults != null && initialIniVersionDefaults.TryGetValue(key, out var val)
+                    ? val
+                    : false;
+            }
+            return LoadIniConfigs();
+        }
+
+        public string ProjectName
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(ExplicitProjectName))
+                    return ExplicitProjectName;
+                if (string.IsNullOrEmpty(_projectName))
+                {
+                    if (Files.Keys.FirstOrDefault(it => it.EndsWith(".uproject", StringComparison.OrdinalIgnoreCase)) is not { } t)
+                    {
+                        t = Files.Keys.FirstOrDefault(
+                            it => !it.StartsWith('/') && it.Contains('/') &&
+                                  !it.SubstringBefore('/').EndsWith("Engine", StringComparison.OrdinalIgnoreCase)) ?? string.Empty;
+                    }
+
+                    _projectName = t.SubstringBefore('/');
+                    if (PathComparer.Equals(_projectName, "MidnightSuns"))
+                        _projectName = "CodaGame";
+                }
+                return _projectName;
+            }
+        }
+'@.Replace("`r`n", "`n")
+Add-StagedIntegration $abstractProviderPath 'public bool ResetAndReloadIniConfigs(' $gameDisplayAnchor $gameDisplayReplacement
+
+# 9. CustomReadOrder and MountSequence on AbstractVfsReader + unconditional enforcement in MountTo (covers UE6 badMountPoint early return).
+$vfsReaderPath = 'CUE4Parse/UE4/VirtualFileSystem/AbstractVfsReader.cs'
+Add-StagedIntegration $vfsReaderPath 'public long MountSequence { get; set; }' '        public long ReadOrder { get; private set; }' "        public long ReadOrder { get; private set; }`n        public long? CustomReadOrder { get; set; }`n        public long MountSequence { get; set; }"
+Add-StagedIntegration $vfsReaderPath 'if (CustomReadOrder.HasValue) ReadOrder = CustomReadOrder.Value;' '            VerifyReadOrder();' "            VerifyReadOrder();`n            if (CustomReadOrder.HasValue) ReadOrder = CustomReadOrder.Value;"
+
+$vfsMountToPath = 'CUE4Parse/UE4/VirtualFileSystem/AesVfsReaderForProvider.cs'
+$mountToAnchor = @'
+    public void MountTo(FileProviderDictionary files, StringComparer pathComparer, EventHandler<int>? vfsMounted = null)
+    {
+        Mount(pathComparer);
+
+        var ioStoreReader = this as IoStoreReader;
+        files.AddFiles(Files, ReadOrder, ioStoreReader?.PackageIdIndex, ioStoreReader?.OptionalSegmentPackageIdIndex);
+        vfsMounted?.Invoke(this, files.Count);
+    }
+'@.Replace("`r`n", "`n")
+$mountToReplacement = @'
+    public void MountTo(FileProviderDictionary files, StringComparer pathComparer, EventHandler<int>? vfsMounted = null)
+    {
+        Mount(pathComparer);
+        if (CustomReadOrder.HasValue)
+            ReadOrder = CustomReadOrder.Value;
+
+        var ioStoreReader = this as IoStoreReader;
+        MountSequence = files.AddFilesWithSequence(Files, ReadOrder, ioStoreReader?.PackageIdIndex, ioStoreReader?.OptionalSegmentPackageIdIndex, this as IAesVfsReader);
+        vfsMounted?.Invoke(this, files.Count);
+    }
+'@.Replace("`r`n", "`n")
+Add-StagedIntegration $vfsMountToPath 'MountSequence = files.AddFilesWithSequence' $mountToAnchor $mountToReplacement
+
+# 10. Unified deterministic (Order, Seq) priority across path lookups, ById, OptionalById, and layer-preserving RebuildForMountedVfs.
+$dictPath = 'CUE4Parse/FileProvider/Vfs/FileProviderDictionary.cs'
+$dictFieldsAnchor = @'
+        private readonly ConcurrentBag<KeyValuePair<long, IReadOnlyDictionary<string, GameFile>>> _indicesBag = [];
+
+        private ConcurrentDictionary<FPackageId, GameFile>? _byId;
+        private ConcurrentDictionary<FPackageId, GameFile>? _optionalById;
+        private int _count;
+        public IReadOnlyDictionary<FPackageId, GameFile> ById => GetPackageIndex();
+        public IReadOnlyDictionary<FPackageId, GameFile> OptionalById => GetOptionalSegmentPackageIndex();
+'@.Replace("`r`n", "`n")
+$dictFieldsReplacement = @'
+        private readonly ConcurrentBag<(long Order, long Seq, IAesVfsReader? Reader, IReadOnlyDictionary<string, GameFile> Files)> _indicesBag = [];
+        private long _nextSequence;
+
+        private ConcurrentDictionary<FPackageId, (long Order, long Seq, GameFile File)>? _byId;
+        private ConcurrentDictionary<FPackageId, (long Order, long Seq, GameFile File)>? _optionalById;
+        private int _count;
+        public IReadOnlyDictionary<FPackageId, GameFile> ById => new OrderedPackageIdDictionaryView(GetPackageIndex());
+        public IReadOnlyDictionary<FPackageId, GameFile> OptionalById => new OrderedPackageIdDictionaryView(GetOptionalSegmentPackageIndex());
+
+        private static void UpsertPackageById(
+            ConcurrentDictionary<FPackageId, (long Order, long Seq, GameFile File)> index,
+            FPackageId packageId, long readOrder, long seq, GameFile file)
+        {
+            index.AddOrUpdate(
+                packageId,
+                static (_, incoming) => incoming,
+                static (_, existing, incoming) =>
+                    incoming.Order > existing.Order || (incoming.Order == existing.Order && incoming.Seq >= existing.Seq)
+                        ? incoming
+                        : existing,
+                (Order: readOrder, Seq: seq, File: file));
+        }
+
+        private sealed class OrderedPackageIdDictionaryView(ConcurrentDictionary<FPackageId, (long Order, long Seq, GameFile File)> inner)
+            : IReadOnlyDictionary<FPackageId, GameFile>
+        {
+            public GameFile this[FPackageId key] => inner[key].File;
+            public IEnumerable<FPackageId> Keys => inner.Keys;
+            public IEnumerable<GameFile> Values => inner.Values.Select(v => v.File);
+            public int Count => inner.Count;
+            public bool ContainsKey(FPackageId key) => inner.ContainsKey(key);
+            public bool TryGetValue(FPackageId key, [MaybeNullWhen(false)] out GameFile value)
+            {
+                if (inner.TryGetValue(key, out var pair))
+                {
+                    value = pair.File;
+                    return true;
+                }
+                value = null;
+                return false;
+            }
+            public IEnumerator<KeyValuePair<FPackageId, GameFile>> GetEnumerator()
+            {
+                foreach (var kvp in inner)
+                    yield return new KeyValuePair<FPackageId, GameFile>(kvp.Key, kvp.Value.File);
+            }
+            IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+        }
+'@.Replace("`r`n", "`n")
+Add-StagedIntegration $dictPath 'OrderedPackageIdDictionaryView' $dictFieldsAnchor $dictFieldsReplacement
+
+$dictIndexHelpersAnchor = @'
+        internal void PreallocatePackageIndex(int capacity)
+        {
+            if (capacity <= 0 || Volatile.Read(ref _byId) is not null)
+                return;
+
+            var packageIndex = new ConcurrentDictionary<FPackageId, GameFile>(Environment.ProcessorCount, capacity);
+            Interlocked.CompareExchange(ref _byId, packageIndex, null);
+        }
+
+        private ConcurrentDictionary<FPackageId, GameFile> GetPackageIndex()
+        {
+            var packageIndex = Volatile.Read(ref _byId);
+            if (packageIndex is not null)
+                return packageIndex;
+
+            var newPackageIndex = new ConcurrentDictionary<FPackageId, GameFile>();
+            return Interlocked.CompareExchange(ref _byId, newPackageIndex, null) ?? newPackageIndex;
+        }
+
+        private ConcurrentDictionary<FPackageId, GameFile> GetOptionalSegmentPackageIndex()
+        {
+            var packageIndex = Volatile.Read(ref _optionalById);
+            if (packageIndex is not null)
+                return packageIndex;
+
+            var newPackageIndex = new ConcurrentDictionary<FPackageId, GameFile>();
+            return Interlocked.CompareExchange(ref _optionalById, newPackageIndex, null) ?? newPackageIndex;
+        }
+
+        /// <summary>
+        /// Tries to find the optional segment package ("Foo.o.uasset") cooked for the package
+        /// with the given id. Unreal Engine loads and merges it together with the package.
+        /// </summary>
+        public bool TryGetOptionalSegmentPackage(FPackageId packageId, [MaybeNullWhen(false)] out GameFile file)
+        {
+            var packageIndex = Volatile.Read(ref _optionalById);
+            if (packageIndex is not null && packageIndex.TryGetValue(packageId, out file))
+                return true;
+
+            file = null;
+            return false;
+        }
+'@.Replace("`r`n", "`n")
+$dictIndexHelpersReplacement = @'
+        internal void PreallocatePackageIndex(int capacity)
+        {
+            if (capacity <= 0 || Volatile.Read(ref _byId) is not null)
+                return;
+
+            var packageIndex = new ConcurrentDictionary<FPackageId, (long Order, long Seq, GameFile File)>(Environment.ProcessorCount, capacity);
+            Interlocked.CompareExchange(ref _byId, packageIndex, null);
+        }
+
+        private ConcurrentDictionary<FPackageId, (long Order, long Seq, GameFile File)> GetPackageIndex()
+        {
+            var packageIndex = Volatile.Read(ref _byId);
+            if (packageIndex is not null)
+                return packageIndex;
+
+            var newPackageIndex = new ConcurrentDictionary<FPackageId, (long Order, long Seq, GameFile File)>();
+            return Interlocked.CompareExchange(ref _byId, newPackageIndex, null) ?? newPackageIndex;
+        }
+
+        private ConcurrentDictionary<FPackageId, (long Order, long Seq, GameFile File)> GetOptionalSegmentPackageIndex()
+        {
+            var packageIndex = Volatile.Read(ref _optionalById);
+            if (packageIndex is not null)
+                return packageIndex;
+
+            var newPackageIndex = new ConcurrentDictionary<FPackageId, (long Order, long Seq, GameFile File)>();
+            return Interlocked.CompareExchange(ref _optionalById, newPackageIndex, null) ?? newPackageIndex;
+        }
+
+        /// <summary>
+        /// Tries to find the optional segment package ("Foo.o.uasset") cooked for the package
+        /// with the given id. Unreal Engine loads and merges it together with the package.
+        /// </summary>
+        public bool TryGetOptionalSegmentPackage(FPackageId packageId, [MaybeNullWhen(false)] out GameFile file)
+        {
+            var packageIndex = Volatile.Read(ref _optionalById);
+            if (packageIndex is not null && packageIndex.TryGetValue(packageId, out var pair))
+            {
+                file = pair.File;
+                return true;
+            }
+
+            file = null;
+            return false;
+        }
+'@.Replace("`r`n", "`n")
+Add-StagedIntegration $dictPath 'private ConcurrentDictionary<FPackageId, (long Order, long Seq, GameFile File)> GetPackageIndex()' $dictIndexHelpersAnchor $dictIndexHelpersReplacement
+
+$dictAddFilesAnchor = @'
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void AddFiles(IReadOnlyDictionary<string, GameFile> newFiles, long readOrder = 0,
+            IReadOnlyDictionary<FPackageId, GameFile>? packageFiles = null,
+            IReadOnlyDictionary<FPackageId, GameFile>? optionalSegmentPackageFiles = null)
+        {
+            if (packageFiles is null)
+            {
+                ConcurrentDictionary<FPackageId, GameFile>? packageIndex = null;
+                foreach (var file in newFiles.Values)
+                {
+                    // packages, their optional variant and their respective payloads share the same id
+                    // only load the normal package in this dict for later use by IoPackage.ImportedPackages
+                    if (file is FIoStoreEntry { IsPackageData: true, IsOptionalPackage: false } ioEntry)
+                    {
+                        (packageIndex ??= GetPackageIndex())[ioEntry.ChunkId.AsPackageId()] = file;
+                    }
+                }
+            }
+            else
+            {
+                var packageIndex = GetPackageIndex();
+                foreach (var (packageId, file) in packageFiles)
+                    packageIndex[packageId] = file;
+            }
+
+            _indicesBag.Add(new KeyValuePair<long, IReadOnlyDictionary<string, GameFile>>(readOrder, newFiles));
+            Interlocked.Add(ref _count, CountVisible(newFiles));
+
+            if (optionalSegmentPackageFiles is { Count: > 0 })
+            {
+                var optionalSegmentIndex = GetOptionalSegmentPackageIndex();
+                foreach (var (packageId, file) in optionalSegmentPackageFiles)
+                    optionalSegmentIndex[packageId] = file;
+            }
+        }
+'@.Replace("`r`n", "`n")
+$dictAddFilesReplacement = @'
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void AddFiles(IReadOnlyDictionary<string, GameFile> newFiles, long readOrder = 0,
+            IReadOnlyDictionary<FPackageId, GameFile>? packageFiles = null,
+            IReadOnlyDictionary<FPackageId, GameFile>? optionalSegmentPackageFiles = null) =>
+            AddFilesWithSequence(newFiles, readOrder, packageFiles, optionalSegmentPackageFiles);
+
+        public long AddFilesWithSequence(IReadOnlyDictionary<string, GameFile> newFiles, long readOrder = 0,
+            IReadOnlyDictionary<FPackageId, GameFile>? packageFiles = null,
+            IReadOnlyDictionary<FPackageId, GameFile>? optionalSegmentPackageFiles = null,
+            IAesVfsReader? sourceReader = null)
+        {
+            var seq = Interlocked.Increment(ref _nextSequence);
+            if (packageFiles is null)
+            {
+                ConcurrentDictionary<FPackageId, (long Order, long Seq, GameFile File)>? packageIndex = null;
+                foreach (var file in newFiles.Values)
+                {
+                    // packages, their optional variant and their respective payloads share the same id
+                    // only load the normal package in this dict for later use by IoPackage.ImportedPackages
+                    if (file is FIoStoreEntry { IsPackageData: true, IsOptionalPackage: false } ioEntry)
+                    {
+                        UpsertPackageById(packageIndex ??= GetPackageIndex(), ioEntry.ChunkId.AsPackageId(), readOrder, seq, file);
+                    }
+                }
+            }
+            else
+            {
+                var packageIndex = GetPackageIndex();
+                foreach (var (packageId, file) in packageFiles)
+                    UpsertPackageById(packageIndex, packageId, readOrder, seq, file);
+            }
+
+            _indicesBag.Add((readOrder, seq, sourceReader, newFiles));
+            Interlocked.Add(ref _count, CountVisible(newFiles));
+
+            if (optionalSegmentPackageFiles is { Count: > 0 })
+            {
+                var optionalSegmentIndex = GetOptionalSegmentPackageIndex();
+                foreach (var (packageId, file) in optionalSegmentPackageFiles)
+                    UpsertPackageById(optionalSegmentIndex, packageId, readOrder, seq, file);
+            }
+            return seq;
+        }
+
+        public void RebuildForMountedVfs(ICollection<IAesVfsReader> mountedReaders)
+        {
+            var mountedSet = mountedReaders as HashSet<IAesVfsReader> ?? [.. mountedReaders];
+            var existing = _indicesBag.ToArray();
+            var retained = new List<(long Order, long Seq, IAesVfsReader? Reader, IReadOnlyDictionary<string, GameFile> Files)>(existing.Length);
+            var retainedReaders = new HashSet<IAesVfsReader>();
+
+            foreach (var entry in existing)
+            {
+                if (entry.Reader is not null)
+                {
+                    if (mountedSet.Contains(entry.Reader))
+                    {
+                        retained.Add(entry);
+                        retainedReaders.Add(entry.Reader);
+                    }
+                }
+                else if (entry.Files.Values.FirstOrDefault() is not VfsEntry)
+                {
+                    retained.Add(entry);
+                }
+            }
+
+            foreach (var reader in mountedSet
+                .Where(r => !retainedReaders.Contains(r))
+                .OrderBy(r => r.ReadOrder)
+                .ThenBy(r => (r as AbstractVfsReader)?.MountSequence ?? 0L))
+            {
+                var seq = (reader as AbstractVfsReader)?.MountSequence ?? 0L;
+                if (seq <= 0)
+                {
+                    seq = Interlocked.Increment(ref _nextSequence);
+                    if (reader is AbstractVfsReader vfs) vfs.MountSequence = seq;
+                }
+                retained.Add((reader.ReadOrder, seq, reader, reader.Files));
+            }
+
+            Clear();
+            foreach (var entry in retained.OrderBy(x => x.Order).ThenBy(x => x.Seq))
+            {
+                _indicesBag.Add(entry);
+                Interlocked.Add(ref _count, CountVisible(entry.Files));
+                if (entry.Reader is CUE4Parse.UE4.IO.IoStoreReader io)
+                {
+                    if (io.PackageIdIndex is { Count: > 0 })
+                    {
+                        var packageIndex = GetPackageIndex();
+                        foreach (var (packageId, file) in io.PackageIdIndex)
+                            UpsertPackageById(packageIndex, packageId, entry.Order, entry.Seq, file);
+                    }
+                    if (io.OptionalSegmentPackageIdIndex is { Count: > 0 })
+                    {
+                        var optionalSegmentIndex = GetOptionalSegmentPackageIndex();
+                        foreach (var (packageId, file) in io.OptionalSegmentPackageIdIndex)
+                            UpsertPackageById(optionalSegmentIndex, packageId, entry.Order, entry.Seq, file);
+                    }
+                }
+                else
+                {
+                    ConcurrentDictionary<FPackageId, (long Order, long Seq, GameFile File)>? packageIndex = null;
+                    foreach (var file in entry.Files.Values)
+                    {
+                        if (file is FIoStoreEntry { IsPackageData: true, IsOptionalPackage: false } ioEntry)
+                            UpsertPackageById(packageIndex ??= GetPackageIndex(), ioEntry.ChunkId.AsPackageId(), entry.Order, entry.Seq, file);
+                    }
+                }
+            }
+        }
+'@.Replace("`r`n", "`n")
+Add-StagedIntegration $dictPath 'public long AddFilesWithSequence' $dictAddFilesAnchor $dictAddFilesReplacement
+
+$dictLookupAnchor = @'
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool ContainsKey(string key)
+        {
+            return _indicesBag.Any(files => files.Value.ContainsKey(key));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryGetValue(string key, [MaybeNullWhen(false)] out GameFile value)
+        {
+            foreach (var files in _indicesBag.OrderByDescending(kvp => kvp.Key))
+            {
+                if (files.Value.TryGetValue(key, out value))
+                    return true;
+            }
+
+            value = null;
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryGetValues(string key, out List<GameFile> values)
+        {
+            values = [];
+            foreach (var files in _indicesBag.OrderByDescending(kvp => kvp.Key))
+            {
+                if (files.Value.TryGetValue(key, out var value))
+                {
+                    values.Add(value);
+                }
+            }
+            return values.Count > 0;
+        }
+
+        public GameFile this[string path] => TryGetValue(path, out var value) ? value : throw new KeyNotFoundException();
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public IEnumerator<KeyValuePair<string, GameFile>> GetEnumerator()
+        {
+            return (from index in _indicesBag.OrderByDescending(kvp => kvp.Key) from entry in index.Value where !entry.Value.IsHidden select entry).GetEnumerator();
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+        public int Count => Volatile.Read(ref _count);
+
+        private class KeyEnumerable : IEnumerable<string>
+        {
+            private readonly FileProviderDictionary _orig;
+
+            internal KeyEnumerable(FileProviderDictionary orig)
+            {
+                _orig = orig;
+            }
+
+            public IEnumerator<string> GetEnumerator()
+            {
+                return (from index in _orig._indicesBag.OrderByDescending(kvp => kvp.Key) from entry in index.Value where !entry.Value.IsHidden select entry.Key).GetEnumerator();
+            }
+
+            IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+        }
+
+        private class ValueEnumerable : IEnumerable<GameFile>
+        {
+            private readonly FileProviderDictionary _orig;
+
+            internal ValueEnumerable(FileProviderDictionary orig)
+            {
+                _orig = orig;
+            }
+
+            public IEnumerator<GameFile> GetEnumerator()
+            {
+                return (from index in _orig._indicesBag.OrderByDescending(kvp => kvp.Key) from value in index.Value.Values where !value.IsHidden select value).GetEnumerator();
+            }
+
+            IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+        }
+'@.Replace("`r`n", "`n")
+$dictLookupReplacement = @'
+        public Dictionary<string, GameFile> BuildEffectivePathMap(StringComparer comparer, CancellationToken cancellationToken = default)
+        {
+            var winners = new Dictionary<string, GameFile>(comparer);
+            var scanned = 0;
+            foreach (var index in _indicesBag.OrderByDescending(x => x.Order).ThenByDescending(x => x.Seq))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                foreach (var kv in index.Files)
+                {
+                    if ((++scanned & 0x3FF) == 0)
+                        cancellationToken.ThrowIfCancellationRequested();
+                    winners.TryAdd(kv.Key, kv.Value);
+                }
+            }
+            return winners;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool ContainsKey(string key)
+        {
+            return _indicesBag.Any(entry => entry.Files.ContainsKey(key));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryGetValue(string key, [MaybeNullWhen(false)] out GameFile value)
+        {
+            foreach (var entry in _indicesBag.OrderByDescending(x => x.Order).ThenByDescending(x => x.Seq))
+            {
+                if (entry.Files.TryGetValue(key, out value))
+                    return true;
+            }
+
+            value = null;
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryGetValues(string key, out List<GameFile> values)
+        {
+            values = [];
+            foreach (var entry in _indicesBag.OrderByDescending(x => x.Order).ThenByDescending(x => x.Seq))
+            {
+                if (entry.Files.TryGetValue(key, out var value))
+                {
+                    values.Add(value);
+                }
+            }
+            return values.Count > 0;
+        }
+
+        public GameFile this[string path] => TryGetValue(path, out var value) ? value : throw new KeyNotFoundException();
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public IEnumerator<KeyValuePair<string, GameFile>> GetEnumerator()
+        {
+            return (from index in _indicesBag.OrderByDescending(x => x.Order).ThenByDescending(x => x.Seq) from entry in index.Files where !entry.Value.IsHidden select entry).GetEnumerator();
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+        public int Count => Volatile.Read(ref _count);
+
+        private class KeyEnumerable : IEnumerable<string>
+        {
+            private readonly FileProviderDictionary _orig;
+
+            internal KeyEnumerable(FileProviderDictionary orig)
+            {
+                _orig = orig;
+            }
+
+            public IEnumerator<string> GetEnumerator()
+            {
+                return (from index in _orig._indicesBag.OrderByDescending(x => x.Order).ThenByDescending(x => x.Seq) from entry in index.Files where !entry.Value.IsHidden select entry.Key).GetEnumerator();
+            }
+
+            IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+        }
+
+        private class ValueEnumerable : IEnumerable<GameFile>
+        {
+            private readonly FileProviderDictionary _orig;
+
+            internal ValueEnumerable(FileProviderDictionary orig)
+            {
+                _orig = orig;
+            }
+
+            public IEnumerator<GameFile> GetEnumerator()
+            {
+                return (from index in _orig._indicesBag.OrderByDescending(x => x.Order).ThenByDescending(x => x.Seq) from value in index.Files.Values where !value.IsHidden select value).GetEnumerator();
+            }
+
+            IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+        }
+'@.Replace("`r`n", "`n")
+Add-StagedIntegration $dictPath 'ThenByDescending(x => x.Seq)' $dictLookupAnchor $dictLookupReplacement
+
+# 11. Active-package + optional-segment cross-container ScanForPackageRefs and (Order DESC, Seq DESC) StoreEntry lookup.
+$vfsRefsAnchor = @'
+        public List<GameFile> ScanForPackageRefs(GameFile asset)
+        {
+            if (asset is not FIoStoreEntry { IsUePackage: true })
+                return [];
+
+            var package = LoadPackage(asset);
+            var id = FPackageId.FromName(package.Name);
+            var refList = new List<GameFile>();
+            foreach (var reader in MountedVfs)
+            {
+                if (reader is not IoStoreReader { ContainerHeader: { StoreEntries.Length: > 0 } header } ioReader)
+                    continue;
+                for (var i = 0; i < header.StoreEntries.Length; i++)
+                {
+                    if (header.StoreEntries[i].ImportedPackages.Contains(id) && ioReader.PackageIdIndex.TryGetValue(header.PackageIds[i], out var file))
+                    {
+                        refList.Add(file);
+                    }
+                }
+            }
+            return refList;
+        }
+
+        public FFilePackageStoreEntry? TryFindStoreEntry(FPackageId packageId)
+        {
+            FFilePackageStoreEntry? storeEntry = null;
+            foreach (var reader in MountedVfs)
+            {
+                if (reader is not IoStoreReader { ContainerHeader: { StoreEntries.Length: > 0 } header })
+                    continue;
+
+                var idx = Array.IndexOf(header.PackageIds, packageId);
+                if (idx != -1)
+                {
+                    storeEntry = header.StoreEntries[idx];
+                    break;
+                }
+            }
+            return storeEntry;
+        }
+
+        /// <summary>
+        /// Finds the store entry of the optional segment of a package, which lives
+        /// in the dedicated optional segment arrays of a container header.
+        /// </summary>
+        public FFilePackageStoreEntry? TryFindOptionalSegmentStoreEntry(FPackageId packageId)
+        {
+            FFilePackageStoreEntry? storeEntry = null;
+            foreach (var reader in MountedVfs)
+            {
+                if (reader is not IoStoreReader { ContainerHeader: { OptionalSegmentStoreEntries.Length: > 0 } header })
+                    continue;
+
+                var idx = Array.IndexOf(header.OptionalSegmentPackageIds, packageId);
+                if (idx != -1)
+                {
+                    storeEntry = header.OptionalSegmentStoreEntries[idx];
+                    break;
+                }
+            }
+
+            return storeEntry;
+        }
+'@.Replace("`r`n", "`n")
+$vfsRefsReplacement = @'
+        public List<GameFile> ScanForPackageRefs(GameFile asset, CancellationToken cancellationToken = default)
+        {
+            if (asset is not FIoStoreEntry { IsUePackage: true })
+                return [];
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var package = LoadPackage(asset);
+            var id = FPackageId.FromName(package.Name);
+            var orderedIoReaders = MountedVfs
+                .OfType<IoStoreReader>()
+                .OrderByDescending(r => r.ReadOrder)
+                .ThenByDescending(r => r.MountSequence)
+                .ToArray();
+
+            var activeStoreEntries = new Dictionary<FPackageId, FFilePackageStoreEntry>();
+            var activeOptionalStoreEntries = new Dictionary<FPackageId, FFilePackageStoreEntry>();
+            var perHeaderStore = new Dictionary<FIoContainerHeader, Dictionary<FPackageId, FFilePackageStoreEntry>>(ReferenceEqualityComparer.Instance);
+            var perHeaderOptional = new Dictionary<FIoContainerHeader, Dictionary<FPackageId, FFilePackageStoreEntry>>(ReferenceEqualityComparer.Instance);
+
+            foreach (var ioReader in orderedIoReaders)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (ioReader.ContainerHeader is not { } header)
+                    continue;
+                if (header.StoreEntries is { Length: > 0 } storeEntries && header.PackageIds is { Length: > 0 } packageIds)
+                {
+                    var count = Math.Min(storeEntries.Length, packageIds.Length);
+                    Dictionary<FPackageId, FFilePackageStoreEntry>? localMap = null;
+                    if (!perHeaderStore.ContainsKey(header))
+                    {
+                        localMap = new Dictionary<FPackageId, FFilePackageStoreEntry>(count);
+                        perHeaderStore[header] = localMap;
+                    }
+                    for (var i = 0; i < count; i++)
+                    {
+                        if ((i & 0x3FF) == 0)
+                            cancellationToken.ThrowIfCancellationRequested();
+                        activeStoreEntries.TryAdd(packageIds[i], storeEntries[i]);
+                        localMap?.TryAdd(packageIds[i], storeEntries[i]);
+                    }
+                }
+                if (header.OptionalSegmentStoreEntries is { Length: > 0 } optEntries && header.OptionalSegmentPackageIds is { Length: > 0 } optIds)
+                {
+                    var optCount = Math.Min(optEntries.Length, optIds.Length);
+                    Dictionary<FPackageId, FFilePackageStoreEntry>? localOptMap = null;
+                    if (!perHeaderOptional.ContainsKey(header))
+                    {
+                        localOptMap = new Dictionary<FPackageId, FFilePackageStoreEntry>(optCount);
+                        perHeaderOptional[header] = localOptMap;
+                    }
+                    for (var i = 0; i < optCount; i++)
+                    {
+                        if ((i & 0x3FF) == 0)
+                            cancellationToken.ThrowIfCancellationRequested();
+                        activeOptionalStoreEntries.TryAdd(optIds[i], optEntries[i]);
+                        localOptMap?.TryAdd(optIds[i], optEntries[i]);
+                    }
+                }
+            }
+
+            FFilePackageStoreEntry? ResolveLocalStoreEntry(FIoContainerHeader? localHeader, FPackageId pkgId, bool isOptionalSegment)
+            {
+                if (localHeader is null) return null;
+                FFilePackageStoreEntry? storeEntry = null;
+                FFilePackageStoreEntry? optEntry = null;
+                if (perHeaderStore.TryGetValue(localHeader, out var sMap))
+                    sMap.TryGetValue(pkgId, out storeEntry);
+                if (perHeaderOptional.TryGetValue(localHeader, out var oMap))
+                    oMap.TryGetValue(pkgId, out optEntry);
+
+                if (isOptionalSegment && optEntry is not null)
+                    return optEntry;
+                if (storeEntry is not null)
+                    return storeEntry;
+                return optEntry;
+            }
+
+            var refList = new List<GameFile>();
+            var seen = new HashSet<GameFile>();
+            foreach (var (pkgId, activeFile) in Files.ById)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var localHeader = (activeFile as FIoStoreEntry)?.IoStoreReader.ContainerHeader;
+                var storeEntry = ResolveLocalStoreEntry(localHeader, pkgId, isOptionalSegment: false)
+                    ?? (activeStoreEntries.TryGetValue(pkgId, out var globalEntry) ? globalEntry : null);
+                if (storeEntry?.ImportedPackages is { Length: > 0 } imported &&
+                    imported.Contains(id) &&
+                    seen.Add(activeFile))
+                {
+                    refList.Add(activeFile);
+                }
+            }
+            foreach (var (pkgId, optFile) in Files.OptionalById)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (optFile is not FIoStoreEntry { IsUePackage: true } optEntry)
+                    continue;
+                var hasMain = Files.ById.TryGetValue(pkgId, out var mainFile);
+                if (hasMain && (mainFile is not FIoStoreEntry { IsOptionalSegmentPackage: false, IsPackageData: true } || ReferenceEquals(optEntry, mainFile)))
+                    continue;
+                var effectiveOptHeader = optEntry.IoStoreReader.ContainerHeader ?? (hasMain ? (mainFile as FIoStoreEntry)?.IoStoreReader.ContainerHeader : null);
+                var optStoreEntry = ResolveLocalStoreEntry(effectiveOptHeader, pkgId, isOptionalSegment: true)
+                    ?? (activeOptionalStoreEntries.TryGetValue(pkgId, out var globalOptEntry) ? globalOptEntry : null);
+                if (optStoreEntry?.ImportedPackages is { Length: > 0 } optImported &&
+                    optImported.Contains(id))
+                {
+                    var reportFile = hasMain ? mainFile! : optFile;
+                    if (seen.Add(reportFile))
+                        refList.Add(reportFile);
+                }
+            }
+            return refList;
+        }
+
+        public FFilePackageStoreEntry? TryFindStoreEntry(FPackageId packageId)
+        {
+            FFilePackageStoreEntry? storeEntry = null;
+            foreach (var reader in MountedVfs.OrderByDescending(r => r.ReadOrder).ThenByDescending(r => (r as AbstractVfsReader)?.MountSequence ?? 0L))
+            {
+                if (reader is not IoStoreReader { ContainerHeader: { StoreEntries.Length: > 0, PackageIds.Length: > 0 } header })
+                    continue;
+
+                var idx = Array.IndexOf(header.PackageIds, packageId);
+                if (idx != -1 && idx < header.StoreEntries.Length)
+                {
+                    storeEntry = header.StoreEntries[idx];
+                    break;
+                }
+            }
+            return storeEntry;
+        }
+
+        /// <summary>
+        /// Finds the store entry of the optional segment of a package, which lives
+        /// in the dedicated optional segment arrays of a container header.
+        /// </summary>
+        public FFilePackageStoreEntry? TryFindOptionalSegmentStoreEntry(FPackageId packageId)
+        {
+            FFilePackageStoreEntry? storeEntry = null;
+            foreach (var reader in MountedVfs.OrderByDescending(r => r.ReadOrder).ThenByDescending(r => (r as AbstractVfsReader)?.MountSequence ?? 0L))
+            {
+                if (reader is not IoStoreReader { ContainerHeader: { OptionalSegmentStoreEntries.Length: > 0, OptionalSegmentPackageIds.Length: > 0 } header })
+                    continue;
+
+                var idx = Array.IndexOf(header.OptionalSegmentPackageIds, packageId);
+                if (idx != -1 && idx < header.OptionalSegmentStoreEntries.Length)
+                {
+                    storeEntry = header.OptionalSegmentStoreEntries[idx];
+                    break;
+                }
+            }
+
+            return storeEntry;
+        }
+'@.Replace("`r`n", "`n")
+Add-StagedIntegration $vfsProviderPath 'activeOptionalStoreEntries' $vfsRefsAnchor $vfsRefsReplacement
+
+# 12. Deterministic deduplicated localization loading (highest-priority winning files win without Parallel.ForEach races).
+$i18nPath = 'CUE4Parse/FileProvider/InternationalizationDictionary.cs'
+$i18nAnchor = @'
+    private void LoadByPattern(string pattern, IReadOnlyDictionary<string, GameFile> files)
+    {
+        var regex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        // Streamed providers can turn each locres read into one or more network requests. Letting
+        // Parallel.ForEach use every available worker overwhelms BuildPatch/CDN reads and causes
+        // requests to sit in the queue until the HttpClient timeout expires.
+        var parallelOptions = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = _provider is StreamedFileProvider ? 4 : -1
+        };
+        Parallel.ForEach(files.Where(x => regex.IsMatch(x.Key)), parallelOptions, file =>
+        {
+            if (!file.Value.TryCreateReader(out var archive)) return;
+
+            var locres = new FTextLocalizationResource(archive);
+            foreach (var entries in locres.Entries)
+            {
+                var dictionary = (Dictionary<string, string>) _collection.GetOrAdd(entries.Key.Str, _ => new Dictionary<string, string>());
+                lock (dictionary)
+                {
+                    foreach (var entry in entries.Value)
+                    {
+                        // TODO: we ignore the value priority here
+                        dictionary[entry.Key.Str] = entry.Value.LocalizedString;
+                    }
+                }
+            }
+        });
+    }
+
+    private void LoadAion2L10NDatFiles(string culture)
+    {
+        if (_provider is null) return;
+        foreach (var file in _provider.Files.Where(x =>
+                     x.Key.EndsWith("/L10NString.dat", StringComparison.OrdinalIgnoreCase) &&
+                     x.Key.Contains($"/{culture}/", StringComparison.OrdinalIgnoreCase)))
+        {
+
+            var locfile = new FAion2L10NFile(file.Value, _provider);
+            var dictionary = (Dictionary<string, string>) _collection.GetOrAdd(locfile.Namespace, _ => new Dictionary<string, string>());
+            lock (dictionary)
+            {
+                foreach (var entry in locfile.Entries)
+                {
+                    dictionary[entry.Key] = entry.Value;
+                }
+            }
+        }
+    }
+'@.Replace("`r`n", "`n")
+$i18nReplacement = @'
+    private void LoadByPattern(string pattern, IReadOnlyDictionary<string, GameFile> files)
+    {
+        var regex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        // MCP deterministic localization integration: files enumerates descending by (ReadOrder, Seq);
+        // deduplicate by path to keep winning overrides, then merge lowest-to-highest so higher overlays win cleanly.
+        var orderedEffective = files
+            .Select((kvp, index) => (kvp.Key, kvp.Value, EnumIndex: index))
+            .Where(x => regex.IsMatch(x.Key))
+            .DistinctBy(x => x.Key, _comparer ?? StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(x => x.EnumIndex)
+            .ThenBy(x => x.Key, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        foreach (var file in orderedEffective)
+        {
+            if (!file.Value.TryCreateReader(out var archive)) continue;
+
+            var locres = new FTextLocalizationResource(archive);
+            foreach (var entries in locres.Entries)
+            {
+                var dictionary = (Dictionary<string, string>) _collection.GetOrAdd(entries.Key.Str, _ => new Dictionary<string, string>());
+                lock (dictionary)
+                {
+                    foreach (var entry in entries.Value)
+                    {
+                        dictionary[entry.Key.Str] = entry.Value.LocalizedString;
+                    }
+                }
+            }
+        }
+    }
+
+    private void LoadAion2L10NDatFiles(string culture)
+    {
+        if (_provider is null) return;
+        var orderedEffective = _provider.Files
+            .Select((kvp, index) => (kvp.Key, kvp.Value, EnumIndex: index))
+            .Where(x =>
+                x.Key.EndsWith("/L10NString.dat", StringComparison.OrdinalIgnoreCase) &&
+                x.Key.Contains($"/{culture}/", StringComparison.OrdinalIgnoreCase))
+            .DistinctBy(x => x.Key, _comparer ?? StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(x => x.EnumIndex)
+            .ThenBy(x => x.Key, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        foreach (var file in orderedEffective)
+        {
+            var locfile = new FAion2L10NFile(file.Value, _provider);
+            var dictionary = (Dictionary<string, string>) _collection.GetOrAdd(locfile.Namespace, _ => new Dictionary<string, string>());
+            lock (dictionary)
+            {
+                foreach (var entry in locfile.Entries)
+                {
+                    dictionary[entry.Key] = entry.Value;
+                }
+            }
+        }
+    }
+'@.Replace("`r`n", "`n")
+Add-StagedIntegration $i18nPath 'MCP deterministic localization integration' $i18nAnchor $i18nReplacement
+$i18nResetAnchor = @'
+    public void Clear()
+    {
+        _collection.Clear();
+    }
+'@.Replace("`r`n", "`n")
+$i18nResetReplacement = @'
+    public void Clear()
+    {
+        _collection.Clear();
+    }
+
+    public void Reset()
+    {
+        _collection.Clear();
+        _availableCultures.Clear();
+        _cultureMappings.Clear();
+        _localizationPaths.Clear();
+        Culture = null;
+    }
+'@.Replace("`r`n", "`n")
+Add-StagedIntegration $i18nPath 'public void Reset()' $i18nResetAnchor $i18nResetReplacement
+
+# 13. Expose ApkFileProvider.LoadInto for FilteredDefaultFileProvider.
+Add-StagedIntegration 'CUE4Parse/FileProvider/ApkFileProvider.cs' 'public static int LoadInto(' '    internal static int LoadInto(' '    public static int LoadInto('
+
+# 14. Read-only multi-realm import enumerator on IoPackage so outgoing dependencies include optional segment realms.
+$ioPackagePath = 'CUE4Parse/UE4/Assets/IoPackage.cs'
+$ioPackageRealmAnchor = @'
+        var realm = RealmOf(index.RealmIndex);
+        if (index.IsImport && -index.Index - 1 < realm.ImportMap.Length)
+            return ResolveObjectIndex(realm, realm.ImportMap[-index.Index - 1]);
+        if (index.IsExport && index.Index - 1 < realm.ExportMap.Length)
+            return CreateResolvedExport(realm.ExportBaseIndex + index.Index - 1);
+        return null;
+    }
+'@.Replace("`r`n", "`n")
+$ioPackageRealmReplacement = @'
+        var realm = RealmOf(index.RealmIndex);
+        if (index.IsImport && -index.Index - 1 < realm.ImportMap.Length)
+            return ResolveObjectIndex(realm, realm.ImportMap[-index.Index - 1]);
+        if (index.IsExport && index.Index - 1 < realm.ExportMap.Length)
+            return CreateResolvedExport(realm.ExportBaseIndex + index.Index - 1);
+        return null;
+    }
+
+    public int AllRealmsImportCount
+    {
+        get
+        {
+            var total = 0;
+            foreach (var realm in _realms)
+                total += realm.ImportMap.Length;
+            return total;
+        }
+    }
+
+    public ResolvedObject? ResolveAllRealmImport(int index)
+    {
+        if (index < 0)
+            return null;
+        var remaining = index;
+        foreach (var realm in _realms)
+        {
+            if (remaining < realm.ImportMap.Length)
+                return ResolveObjectIndex(realm, realm.ImportMap[remaining]);
+            remaining -= realm.ImportMap.Length;
+        }
+        return null;
+    }
+
+    public IEnumerable<ResolvedObject?> EnumerateAllRealmImports()
+    {
+        foreach (var realm in _realms)
+        {
+            for (var i = 0; i < realm.ImportMap.Length; i++)
+            {
+                yield return ResolveObjectIndex(realm, realm.ImportMap[i]);
+            }
+        }
+    }
+'@.Replace("`r`n", "`n")
+Add-StagedIntegration $ioPackagePath 'public int AllRealmsImportCount' $ioPackageRealmAnchor $ioPackageRealmReplacement
+
+# Final post-condition verification across key integrated methods before touching disk.
+Assert-StagedContains $dictPath 'UpsertPackageById(optionalSegmentIndex'
+Assert-StagedContains $dictPath 'OrderedPackageIdDictionaryView'
+Assert-StagedContains $dictPath 'public void RebuildForMountedVfs'
+Assert-StagedContains $dictPath 'public Dictionary<string, GameFile> BuildEffectivePathMap'
+Assert-StagedContains $vfsMountToPath 'if (CustomReadOrder.HasValue)'
+Assert-StagedContains $vfsProviderPath 'Files.RebuildForMountedVfs(_mountedVfs.Keys)'
+Assert-StagedContains $vfsProviderPath 'perHeaderStore'
+Assert-StagedContains $i18nPath 'OrderByDescending(x => x.EnumIndex)'
+Assert-StagedContains $i18nPath '_availableCultures.Clear();'
+Assert-StagedContains $abstractProviderPath 'public bool ResetAndReloadIniConfigs('
+Assert-StagedContains $abstractProviderPath 'ExplicitProjectName'
+Assert-StagedContains $ioPackagePath 'public int AllRealmsImportCount'
+Assert-StagedContains $ioPackagePath 'public ResolvedObject? ResolveAllRealmImport(int index)'
+Assert-StagedContains $ioPackagePath 'public IEnumerable<ResolvedObject?> EnumerateAllRealmImports()'
 
 function Assert-DiskContains([string]$RelativePath, [string]$RequiredFragment) {
     $diskText = [IO.File]::ReadAllText((Join-Path $dependencyRoot $RelativePath)).Replace("`r`n", "`n")
     if (!$diskText.Contains($RequiredFragment)) {
         throw "Post-write integration verification failed: expected fragment missing in $RelativePath."
-    }
-}
-
-function Assert-DiskNormalizedSha256([string]$RelativePath, [string]$ExpectedSha256) {
-    $full = Join-Path $dependencyRoot $RelativePath
-    if (!(Test-Path -LiteralPath $full -PathType Leaf)) {
-        throw "Integration verification failed: missing expected dependency file '$RelativePath'."
-    }
-    $text = [IO.File]::ReadAllText($full).Replace("`r`n", "`n")
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        $actual = [BitConverter]::ToString($sha.ComputeHash([Text.UTF8Encoding]::new($false).GetBytes($text))).Replace('-', '').ToLowerInvariant()
-    } finally { $sha.Dispose() }
-    if ($actual -ne $ExpectedSha256) {
-        throw "Dependency profile verification failed for '${RelativePath}': SHA-256 '$actual' does not match expected '$ExpectedSha256'. Remove '$dependencyRoot' and re-run Initialize-Mcp.ps1."
     }
 }
 
@@ -1859,16 +3008,16 @@ Assert-DiskContains $vfsProviderPath 'private static bool UsesSelfContainedEncry
 Assert-DiskContains $vfsProviderPath 'private bool TryBindMountedContentKey'
 Assert-DiskContains $vfsProviderPath 'private void RefreshRequiredKeys()'
 Assert-DiskContains $vfsProviderPath 'Phase 1: Initialize global IoStore containers synchronously'
-Assert-DiskContains $vfsProviderPath 'MCP upstream consistency integration: rebuild Files after PostMount unmounts archives'
-
-# Verify core upstream CUE4Parse files outside the upstream integration set remain byte-identical (LF-normalized) to pinned revision 90b49aa7.
-Assert-DiskNormalizedSha256 'CUE4Parse/FileProvider/AbstractFileProvider.cs' '021111be29c94ce99567aefb0c470e5c1a5d011805a875aba1b5cb68f0e5c83e'
-Assert-DiskNormalizedSha256 'CUE4Parse/FileProvider/Vfs/FileProviderDictionary.cs' '8398f0550560a1959d1aa31a027cda902d70d14ce917e6cce408a5b8625dcdea'
-Assert-DiskNormalizedSha256 'CUE4Parse/UE4/VirtualFileSystem/AbstractVfsReader.cs' '752adf3c5563ad8c782c54c7b22a0735c9e4eee8f85ed43f68b82737eb28347d'
-Assert-DiskNormalizedSha256 'CUE4Parse/UE4/VirtualFileSystem/AesVfsReaderForProvider.cs' 'a7466bf23e608337c3ca72f1a7666ceb29b6c6f77178f7639fd9896fcce14986'
-Assert-DiskNormalizedSha256 'CUE4Parse/FileProvider/InternationalizationDictionary.cs' 'd80e4d4c0983651eb9e9477455bbc93bd92bdba6c800ed06c8323742abb25b57'
-Assert-DiskNormalizedSha256 'CUE4Parse/UE4/Assets/IoPackage.cs' '97592e779f902de8951f2bf92691440155338f7777297c39396c54b0e3e3054c'
-Assert-DiskNormalizedSha256 'CUE4Parse/FileProvider/ApkFileProvider.cs' 'c714f1aa95cebeffb9ba2573a9ded1199824334179b92258cda67a9edcae8470'
+Assert-DiskContains $vfsProviderPath 'Files.RebuildForMountedVfs(_mountedVfs.Keys)'
+Assert-DiskContains $vfsProviderPath 'perHeaderStore'
+Assert-DiskContains $dictPath 'public void RebuildForMountedVfs'
+Assert-DiskContains $dictPath 'public Dictionary<string, GameFile> BuildEffectivePathMap'
+Assert-DiskContains $i18nPath '_availableCultures.Clear();'
+Assert-DiskContains $abstractProviderPath 'public bool ResetAndReloadIniConfigs('
+Assert-DiskContains $abstractProviderPath 'ExplicitProjectName'
+Assert-DiskContains $ioPackagePath 'public int AllRealmsImportCount'
+Assert-DiskContains $ioPackagePath 'public ResolvedObject? ResolveAllRealmImport(int index)'
+Assert-DiskContains $ioPackagePath 'public IEnumerable<ResolvedObject?> EnumerateAllRealmImports()'
 
 [IO.File]::WriteAllText($stampPath, "$expectedStamp`n", [Text.UTF8Encoding]::new($false))
 Write-Host "CUE4Parse MCP integrations ($integrationProfile) are ready."

@@ -24,7 +24,7 @@ This is an independent community project, unaffiliated with the FModel or CUE4Pa
 
 | Task | Available capabilities |
 | --- | --- |
-| Open archives | PAK, IoStore, loose assets, engine/game profiles, local mappings, in-memory AES keys |
+| Open archives | PAK, IoStore, loose assets, in-memory read-only `overlayDirectories`, `excludeSubdirectories`, engine/game profiles, local mappings, in-memory AES keys |
 | Reuse FModel setup | Discover saved games and open the last saved selection with local keys, profile overrides and mappings |
 | Find assets | Directory browsing, paginated path search, asset registry queries, archive statistics |
 | Understand packages | Exports/imports/names, JSON properties and pointers, references, Blueprint pseudocode |
@@ -40,8 +40,8 @@ describe the boundaries. The server does not edit or repack game archives.
 
 **Requires Windows x64.** Release ZIPs include .NET 10; you do not need to install the SDK or runtime.
 
-1. Download `fmodel-mcp-1.1.1-win-x64.zip` and its `.sha256` file from [Releases](https://github.com/plu1337/fmodel-mcp/releases/latest).
-2. Check the ZIP with `Get-FileHash .\fmodel-mcp-1.1.1-win-x64.zip -Algorithm SHA256` against the published checksum, then extract it to a folder.
+1. Download `fmodel-mcp-1.2.0-win-x64.zip` and its `.sha256` file from [Releases](https://github.com/plu1337/fmodel-mcp/releases/latest).
+2. Check the ZIP with `Get-FileHash .\fmodel-mcp-1.2.0-win-x64.zip -Algorithm SHA256` against the published checksum, then extract it to a folder.
 3. Open PowerShell in that extracted folder and run:
 
 ```powershell
@@ -51,7 +51,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Install-Mcp.ps1
 The installer copies the complete release to `%LOCALAPPDATA%\FModelMcp`, tests its MCP connection,
 and registers `fmodel` using the Codex CLI (including the CLI bundled with the desktop app).
 On a fresh install it detects FModel's saved selection, allows that game folder and its local mapping
-cache, and connects an existing cached Oodle library when available. Saved AES keys are read directly
+cache statically (`trustSavedGameRoots=false` by default; pass `-TrustSavedGameRoots` to opt into dynamic
+authorization), and connects an existing cached Oodle library when available (or pass `-OodleLibrary` with
+a signed DLL or `-OodleSha256` to install a version-scoped verified copy). Saved AES keys are read directly
 from FModel's settings when you open a saved game; they are never copied into the MCP configuration.
 An `Inputs` folder is also available for additional archives; exports go to a separate `Exports` folder.
 To allow an existing game folder instead, run the installer from PowerShell with:
@@ -102,7 +104,9 @@ Then remove unwanted installation folders yourself; keep any inputs or exports y
 ### Other MCP clients
 
 Run `Install-Mcp.ps1 -SkipRegistration` and use the generated
-`%LOCALAPPDATA%\FModelMcp\mcp-client.json`, or configure the executable directly:
+`%LOCALAPPDATA%\FModelMcp\mcp-client.json` (or pass `-StageMetadata` with optional `-StageTag` to write isolated
+`.staged` metadata files and smoke-test the candidate version without modifying live `config.json`,
+`mcp-client.json`, or client registration), or configure the executable directly:
 
 ```json
 {

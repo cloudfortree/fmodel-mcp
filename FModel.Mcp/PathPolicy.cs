@@ -82,7 +82,7 @@ public sealed partial class PathPolicy(ServerOptions options)
         }
     }
 
-    public static void CheckInputTree(string root, CancellationToken ct)
+    public static void CheckInputTree(string root, CancellationToken ct, Func<string, bool>? skipDirectory = null)
     {
         var pending = new Stack<string>();
         pending.Push(root);
@@ -91,8 +91,10 @@ public sealed partial class PathPolicy(ServerOptions options)
             ct.ThrowIfCancellationRequested();
             foreach (var item in new DirectoryInfo(directory).EnumerateFileSystemInfos())
             {
+                var isDir = (item.Attributes & FileAttributes.Directory) != 0;
+                if (isDir && skipDirectory?.Invoke(item.FullName) == true) continue;
                 if ((item.Attributes & FileAttributes.ReparsePoint) != 0) throw new ArgumentException("Game directory contains a symbolic link or junction.");
-                if ((item.Attributes & FileAttributes.Directory) != 0) pending.Push(item.FullName);
+                if (isDir) pending.Push(item.FullName);
             }
         }
     }

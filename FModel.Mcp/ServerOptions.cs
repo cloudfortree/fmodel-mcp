@@ -53,7 +53,6 @@ public sealed partial class ServerOptions
             throw new ArgumentException("Configure at least one nonempty inputRoots directory.");
         options.InputRoots = options.InputRoots.Select(p => Path.GetFullPath(p, basePath)).ToArray();
         options.OutputRoot = Path.GetFullPath(options.OutputRoot, basePath);
-        if (options.OodleLibrary is not null) options.OodleLibrary = Path.GetFullPath(options.OodleLibrary, basePath);
         if (options.FModelSettingsPath is not null) options.FModelSettingsPath = Path.GetFullPath(options.FModelSettingsPath, basePath);
         options.NormalizeSavedRootOptions(basePath);
         if (options.MaxSessions is < 1 or > 16 || options.MaxJobs is < 1 or > 1000 || options.MaxBatchAssets is < 1 or > 10000 ||

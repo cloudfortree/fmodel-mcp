@@ -31,11 +31,14 @@ public sealed partial class FModelService : IAsyncDisposable
     private readonly ConcurrentDictionary<string, ExportJob> _jobs = new();
     private readonly SemaphoreSlim _sessionCreation = new(1, 1);
     private readonly object _jobsSync = new();
+    internal Action? BeforeCrossFormatCheckHook { get; set; }
     internal Action? AfterSessionCreationLockHook { get; set; }
     internal Action? BeforeSessionPublishHook { get; set; }
     internal Action<string>? BeforeExportGateHook { get; set; }
     internal Action<string, Task>? OnExportGateWaitTaskCreated { get; set; }
     internal Action<string>? BeforeExportItemHook { get; set; }
+    internal AbstractVfsFileProvider? GetSessionProviderForTest(string id) =>
+        _sessions.TryGetValue(id, out var s) && !s.Closed ? s.Provider : null;
     internal SemaphoreSlim? GetSessionGateForTest(string id) =>
         _sessions.TryGetValue(id, out var s) && !s.Closed ? s.Gate : null;
 
@@ -44,18 +47,13 @@ public sealed partial class FModelService : IAsyncDisposable
         _options = options;
         _paths = paths;
         PropertyUtil.SearchPropertyInTemplate = true;
-        if (options.OodleLibrary is not null)
-        {
-            if (!System.IO.File.Exists(options.OodleLibrary)) throw new FileNotFoundException("Configured Oodle library does not exist.");
-            // Explicit native library loading only; never call the parser's automatic download helper.
-            OodleHelper.Initialize(new OodleDotNet.Oodle(options.OodleLibrary));
-        }
+        InitializeOodleSafely(options.OodleLibrary, options.ConfigBasePath);
     }
 
     public object Capabilities()
     {
         using var authScope = _paths.BeginAuthorizationScope();
-        var version = "1.1.1";
+        var version = typeof(FModelService).Assembly.GetName().Version?.ToString(3) ?? "1.2.0";
         var parser = typeof(DefaultFileProvider).Assembly.GetName().Version?.ToString();
         var effectiveInputRoots = _options.TrustSavedGameRoots ? _paths.EffectiveInputRoots() : _options.InputRoots;
         var configuredSettingsCount = _options.EffectiveSettingsPaths().Length;
@@ -69,11 +67,18 @@ public sealed partial class FModelService : IAsyncDisposable
             transport = "stdio", operatingSystem = Environment.OSVersion.ToString(),
             inputRoots = _options.InputRoots, effectiveInputRoots,
             trustSavedGameRoots = _options.TrustSavedGameRoots, outputRoot = _options.OutputRoot,
-            limits, oodleLoaded, savedGamesConfigured, configuredSettingsCount,
-            workflows = new[] { "local PAK/IoStore/loose files", "AES and USMAP/JMAP", "browse/search", "package exports/properties/imports/names",
+            limits,
+            oodleLoaded,
+            oodleNote = "oodleLoaded reflects the optional native Oodle library; CUE4Parse also includes managed Oodle decompression support for many streams.",
+            oodleLoadError = _oodleLoadError,
+            savedGamesConfigured,
+            configuredSettingsCount,
+            overlaySemantics = "additive_and_replacement_only",
+            workflows = new[] { "local PAK/IoStore/loose files", "in-memory additive/replacement overlays", "AES and USMAP/JMAP", "browse/search", "package exports/properties/imports/names",
                 "IoStore referencers", "asset registry", "localization", "text/binary reads", "texture preview", "raw/JSON/texture/audio/mesh/animation/material/world export", "batch jobs", "session comparison" },
             limitations = new[] { "No control of the desktop FModel UI or 3D viewport", "No Fortnite/Valorant live streaming, remote key lookup or downloads",
                 "No repacking or editing game archives", "Cooked assets do not recover original source code",
+                "Overlays are additive/replacement only (patch deletion markers are not applied; cross-format non-IoStore package overrides over IoStore packages are rejected)",
                 "Support depends on the selected CUE4Parse game profile, mappings, keys and installed native codecs",
                 "IoStore referencers use container import metadata; they are not a complete soft-reference graph" }
         };
@@ -86,7 +91,9 @@ public sealed partial class FModelService : IAsyncDisposable
             transport = "stdio", operatingSystem = Environment.OSVersion.ToString(),
             inputRoots = _options.InputRoots, effectiveInputRoots,
             trustSavedGameRoots = _options.TrustSavedGameRoots, outputRoot = _options.OutputRoot,
-            limits, oodleLoaded, savedGamesConfigured, configuredSettingsCount,
+            limits, oodleLoaded, oodleLoadError = _oodleLoadError,
+            savedGamesConfigured, configuredSettingsCount,
+            overlaySemantics = "additive_and_replacement_only",
             detailsOmittedForBudget = true
         };
         if (ProtocolJson.Serialize(compact).Length <= _options.MaxResponseChars)
@@ -100,7 +107,9 @@ public sealed partial class FModelService : IAsyncDisposable
             effectiveInputRootCount = effectiveInputRoots.Length,
             trustSavedGameRoots = _options.TrustSavedGameRoots,
             outputRootConfigured = !string.IsNullOrWhiteSpace(_options.OutputRoot),
-            limits, oodleLoaded, savedGamesConfigured, configuredSettingsCount,
+            limits, oodleLoaded, hasOodleLoadError = _oodleLoadError is not null,
+            savedGamesConfigured, configuredSettingsCount,
+            overlaySemantics = "additive_and_replacement_only",
             detailsOmittedForBudget = true,
             pathsOmittedForBudget = true
         };
@@ -125,18 +134,32 @@ public sealed partial class FModelService : IAsyncDisposable
 
     private async Task<object> OpenGameInternal(OpenGameOptions request, bool profileFallback, string? profileWarning, CancellationToken ct)
     {
-        using var initialAuthScope = _paths.BeginAuthorizationScope(reuseExisting: true);
-        var directory = _paths.Input(request.Directory, true);
-        var game = ParseEnum<EGame>(request.Game);
-        var platform = ParseEnum<ETexturePlatform>(request.TexturePlatform);
-        if (game == EGame.GAME_AshEchoes && IsAshEchoesPaksSubdirectory(directory))
-            throw new ArgumentException("Ash Echoes requires opening the game root directory containing both Content/Paks and Store, not the Content/Paks subdirectory alone.");
-        var normalizedMappingsPath = request.MappingsPath is null ? null : _paths.Input(request.MappingsPath);
-        var mappings = normalizedMappingsPath is null ? null : LoadMappings(normalizedMappingsPath);
-        var keys = ParseKeys(request.AesKeys ?? []);
-        var versions = new VersionContainer(game, platform, customVersions: new FCustomVersionContainer(request.CustomVersions?.Select(v =>
-            new FCustomVersion(ParseGuid(v.Key), v.Value))), optionOverrides: request.VersionOptions, mapStructTypesOverrides: request.MapStructTypes);
-        initialAuthScope.Dispose();
+        string directory;
+        string[] overlayDirs;
+        string[] excludeRules;
+        Func<string, bool>? skipDir;
+        EGame game;
+        ETexturePlatform platform;
+        ITypeMappingsProvider? mappings;
+        string? normalizedMappingsPath;
+        Dictionary<FGuid, FAesKey> keys;
+        VersionContainer versions;
+
+        using (_paths.BeginAuthorizationScope(reuseExisting: true))
+        {
+            directory = _paths.Input(request.Directory, true);
+            (overlayDirs, excludeRules, skipDir) = PrepareLocalMountOptions(directory, request);
+            game = ParseEnum<EGame>(request.Game);
+            platform = ParseEnum<ETexturePlatform>(request.TexturePlatform);
+            if (game == EGame.GAME_AshEchoes && IsAshEchoesPaksSubdirectory(directory))
+                throw new ArgumentException("Ash Echoes requires opening the game root directory containing both Content/Paks and Store, not the Content/Paks subdirectory alone.");
+            normalizedMappingsPath = request.MappingsPath is null ? null : _paths.Input(request.MappingsPath);
+            mappings = normalizedMappingsPath is null ? null : LoadMappings(normalizedMappingsPath);
+            keys = ParseKeys(request.AesKeys ?? []);
+            versions = new VersionContainer(game, platform, customVersions: new FCustomVersionContainer(request.CustomVersions?.Select(v =>
+                new FCustomVersion(ParseGuid(v.Key), v.Value))), optionOverrides: request.VersionOptions, mapStructTypesOverrides: request.MapStructTypes);
+        }
+        var initialIniVersionDefaults = CaptureIniControlledVersionDefaults(versions);
 
         await _sessionCreation.WaitAsync(ct);
         try
@@ -144,10 +167,11 @@ public sealed partial class FModelService : IAsyncDisposable
             if (_sessions.Count >= _options.MaxSessions) throw new InvalidOperationException("Session limit reached. Close a session first.");
             AfterSessionCreationLockHook?.Invoke();
             // Re-verify authorization after acquiring the creation lock in case saved settings or links changed while queued.
-            VerifyPathsStillAuthorized(directory, normalizedMappingsPath);
+            VerifyPathsStillAuthorized(directory, overlayDirs, normalizedMappingsPath);
             return await Task.Run<object>(() =>
             {
-                PathPolicy.CheckInputTree(directory, ct);
+                PathPolicy.CheckInputTree(directory, ct, skipDir);
+                CheckOverlayTrees(overlayDirs, game, excludeRules, ct);
                 var comparer = game == EGame.GAME_BlackStigma ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
                 AbstractVfsFileProvider provider = game switch
                 {
@@ -156,7 +180,7 @@ public sealed partial class FModelService : IAsyncDisposable
                     EGame.GAME_LordOfMysteries => new LoMDefaultFileProvider(directory, SearchOption.AllDirectories, versions, comparer),
                     EGame.GAME_MarchofGiants => new MogFileProvider(directory, SearchOption.AllDirectories, versions, comparer),
                     EGame.GAME_ArcRaiders or EGame.GAME_Highguard or EGame.GAME_MARVELTokonFightingSouls => new TheiaFileProvider(directory, SearchOption.AllDirectories, versions, comparer),
-                    _ => new DefaultFileProvider(directory, SearchOption.AllDirectories, versions, comparer)
+                    _ => CreateStandardProvider(directory, versions, comparer, skipDir)
                 };
                 try
                 {
@@ -165,23 +189,57 @@ public sealed partial class FModelService : IAsyncDisposable
                     provider.ReadShaderMaps = request.ReadShaderMaps;
                     provider.ReadNaniteData = request.ReadNaniteData;
                     provider.Initialize();
+                    var baseLooseFiles = new Dictionary<string, GameFile>(provider.PathComparer);
+                    foreach (var kv in provider.Files) baseLooseFiles.TryAdd(kv.Key, kv.Value);
+                    var baseRegisteredGlobalContainer = provider.UnloadedVfs.Concat(provider.MountedVfs).Any(IsGlobalIoStoreContainer);
+                    var baseDiskHasGlobalContainer = baseRegisteredGlobalContainer || HasPhysicalGlobalIoStoreFile(directory, skipDir);
+                    var baseGlobalContainerBroken = !baseRegisteredGlobalContainer && baseDiskHasGlobalContainer;
+
                     provider.Mount();
                     if (keys.Count > 0) provider.SubmitKeys(keys);
+
+                    var baseMountRoot = ResolveBaseMountRoot(provider, directory);
+                    List<OverlayMountInfo> overlayMounts = [];
+                    List<LooseOverlayLayer> looseLayers = [];
+                    Dictionary<string, List<IAesVfsReader>> overlayReadersByDir = new(StringComparer.OrdinalIgnoreCase);
+                    HashSet<IAesVfsReader> overlayReaders = [];
+                    if (overlayDirs.Length > 0)
+                    {
+                        (baseMountRoot, overlayMounts, looseLayers, overlayReadersByDir, overlayReaders) =
+                            MountOverlayDirectories(provider, directory, overlayDirs, versions, keys, baseDiskHasGlobalContainer, ct);
+                        provider.ExplicitProjectName = baseMountRoot;
+                    }
+
+                    var mountStateBeforePost = CaptureMountState(provider);
                     provider.PostMount();
                     ct.ThrowIfCancellationRequested();
+
                     var session = new GameSession(Guid.NewGuid().ToString("N"), directory, provider)
                     {
                         MappingsPath = normalizedMappingsPath,
                         ProfileFallback = profileFallback,
-                        ProfileWarning = profileWarning
+                        ProfileWarning = profileWarning,
+                        OverlayDirectories = overlayDirs,
+                        ExcludedSubdirectories = excludeRules,
+                        BaseMountRoot = baseMountRoot,
+                        BaseLooseFiles = baseLooseFiles,
+                        BaseHasGlobalContainer = baseDiskHasGlobalContainer,
+                        BaseGlobalContainerBroken = baseGlobalContainerBroken,
+                        InitialIniVersionDefaults = initialIniVersionDefaults,
+                        LooseOverlayLayers = looseLayers,
+                        OverlayMounts = overlayMounts,
+                        OverlayReadersByDirectory = overlayReadersByDir,
+                        OverlayReaders = overlayReaders
                     };
-                    session.RefreshFiles();
+                    HandlePostKeySubmissionRefresh(session, mountStateBeforePost, ct);
+
                     BeforeSessionPublishHook?.Invoke();
                     // Re-verify authorization and response budget right before publishing so revoked or unreturnable sessions never leak.
-                    VerifyPathsStillAuthorized(directory, normalizedMappingsPath);
+                    VerifyPathsStillAuthorized(directory, overlayDirs, normalizedMappingsPath);
                     var info = BuildSessionInfoResponse(session);
                     if (ProtocolJson.Serialize(info).Length > _options.MaxResponseChars)
-                        throw new InvalidOperationException("Session metadata exceeds maxResponseChars. Increase maxResponseChars.");
+                        throw new InvalidOperationException("Session metadata exceeds maxResponseChars. Increase maxResponseChars or reduce overlay directories.");
+
                     _sessions[session.Id] = session;
                     return info;
                 }
@@ -218,7 +276,7 @@ public sealed partial class FModelService : IAsyncDisposable
                     }
                     continue;
                 }
-                visible.Add(new { sessionId = s.Id, directory = s.Directory });
+                visible.Add(new { sessionId = s.Id, directory = s.Directory, overlayDirectories = s.OverlayDirectories, excludedSubdirectories = s.ExcludedSubdirectories });
             }
             return new { sessions = visible.ToArray() };
         }
@@ -227,14 +285,18 @@ public sealed partial class FModelService : IAsyncDisposable
 
     private static object SessionInfo(GameSession s) => new
     {
-        sessionId = s.Id, directory = s.Directory, projectName = s.Provider.ProjectName, game = FormatCanonicalGameName(s.Provider.Versions.Game),
+        sessionId = s.Id, directory = s.Directory, overlayDirectories = s.OverlayDirectories,
+        overlayMounts = s.OverlayMounts, excludedSubdirectories = s.ExcludedSubdirectories,
+        projectName = s.Provider.ProjectName, game = FormatCanonicalGameName(s.Provider.Versions.Game),
         texturePlatform = s.Provider.Versions.Platform.ToString(), providerType = s.Provider.GetType().Name,
         profileFallback = s.ProfileFallback, warning = s.ProfileWarning,
         fileCount = s.Files.Length, mountedArchives = s.Provider.MountedVfs.Count, unloadedArchives = s.Provider.UnloadedVfs.Count,
         requiredKeyGuids = s.Provider.RequiredKeys.Select(k => k.ToString()).ToArray(), suppliedKeyCount = s.Provider.Keys.Count,
         mappingsPath = s.MappingsPath, hasMappings = s.Provider.MappingsContainer is not null,
         culture = s.Provider.Internationalization.Culture, registryLoaded = s.Registry is not null,
-        hasIoStoreGlobalData = s.Provider.GlobalData is not null
+        hasIoStoreGlobalData = s.Provider.GlobalData is not null,
+        globalDataSource = s.GlobalDataSource,
+        baseGlobalContainerBroken = s.BaseGlobalContainerBroken
     };
 
     private object BuildSessionInfoResponse(GameSession s)
@@ -246,21 +308,28 @@ public sealed partial class FModelService : IAsyncDisposable
         var requiredKeyCount = s.Provider.RequiredKeys.Count;
         object compact = new
         {
-            sessionId = s.Id, directory = s.Directory, projectName = s.Provider.ProjectName, game = FormatCanonicalGameName(s.Provider.Versions.Game),
+            sessionId = s.Id, directory = s.Directory,
+            overlayDirectoryCount = s.OverlayDirectories.Length,
+            overlayMountsOmittedForBudget = s.OverlayMounts.Count > 0,
+            projectName = s.Provider.ProjectName, game = FormatCanonicalGameName(s.Provider.Versions.Game),
             texturePlatform = s.Provider.Versions.Platform.ToString(), providerType = s.Provider.GetType().Name,
             profileFallback = s.ProfileFallback, warning = s.ProfileWarning,
             fileCount = s.Files.Length, mountedArchives = s.Provider.MountedVfs.Count, unloadedArchives = s.Provider.UnloadedVfs.Count,
             requiredKeyCount, requiredKeyGuidsOmittedForBudget = requiredKeyCount > 0, suppliedKeyCount = s.Provider.Keys.Count,
             mappingsPath = s.MappingsPath, hasMappings = s.Provider.MappingsContainer is not null,
             culture = s.Provider.Internationalization.Culture, registryLoaded = s.Registry is not null,
-            hasIoStoreGlobalData = s.Provider.GlobalData is not null
+            hasIoStoreGlobalData = s.Provider.GlobalData is not null,
+            globalDataSource = s.GlobalDataSource,
+            baseGlobalContainerBroken = s.BaseGlobalContainerBroken
         };
         if (ProtocolJson.Serialize(compact).Length <= _options.MaxResponseChars)
             return compact;
 
         return new
         {
-            sessionId = s.Id, projectName = s.Provider.ProjectName, game = FormatCanonicalGameName(s.Provider.Versions.Game),
+            sessionId = s.Id,
+            overlayDirectoryCount = s.OverlayDirectories.Length,
+            projectName = s.Provider.ProjectName, game = FormatCanonicalGameName(s.Provider.Versions.Game),
             texturePlatform = s.Provider.Versions.Platform.ToString(), providerType = s.Provider.GetType().Name,
             profileFallback = s.ProfileFallback,
             fileCount = s.Files.Length, mountedArchives = s.Provider.MountedVfs.Count, unloadedArchives = s.Provider.UnloadedVfs.Count,
@@ -268,6 +337,8 @@ public sealed partial class FModelService : IAsyncDisposable
             hasMappings = s.Provider.MappingsContainer is not null,
             culture = s.Provider.Internationalization.Culture, registryLoaded = s.Registry is not null,
             hasIoStoreGlobalData = s.Provider.GlobalData is not null,
+            globalDataSource = s.GlobalDataSource,
+            baseGlobalContainerBroken = s.BaseGlobalContainerBroken,
             metadataOmittedForBudget = true
         };
     }
@@ -304,10 +375,22 @@ public sealed partial class FModelService : IAsyncDisposable
         var parsed = ParseKeys(keys);
         return InSession(id, s =>
         {
-            s.Provider.SubmitKeys(parsed);
-            s.Provider.PostMount();
-            s.RefreshFiles();
-            return BuildSessionInfoResponse(s);
+            // Check cancellation BEFORE mutating Provider so a pre-cancelled request never destroys a healthy session.
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                var mountStateBefore = CaptureMountState(s.Provider);
+                s.Provider.SubmitKeys(parsed);
+                s.Provider.PostMount();
+                HandlePostKeySubmissionRefresh(s, mountStateBefore, ct);
+                return BuildSessionInfoResponse(s);
+            }
+            catch
+            {
+                // Once Provider mutation begins, any conflict, cancellation, or refresh error before consistency checks complete must invalidate the session.
+                RevokeSessionLocked(s);
+                throw;
+            }
         }, ct);
     }
 

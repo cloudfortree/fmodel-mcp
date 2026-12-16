@@ -15,6 +15,7 @@ CUE4Parse integrations are applied by scripts/Initialize-Mcp.ps1:
 - Honor of Kings World and Crystal of Atlan index caches stay strictly in memory without writing to input or parent directories.
 - Ash Echoes store/repo lookups are confined to the opened working directory, and ProSpi native DLL extraction/executable scanning is disabled.
 - Encrypted global.utoc initialization, plaintext-index/encrypted-content PAK key binding, and PostMount file-index rebuilding are hardened for MCP sessions.
+- Local-enhancements overlay integrations add CustomReadOrder/MountSequence, atomic (Order, Seq) PackageId and optional-segment precedence, active-package cross-container ScanForPackageRefs, deterministic deduplicated localization loading, resettable ProjectName, and public ApkFileProvider.LoadInto.
 - Microsoft.Bcl.Memory 11.0.0 is referenced directly by the pinned upstream CUE4Parse revision and verified during initialization.
 
 Binary releases include CUE4Parse's LICENSE and NOTICE under licenses/, a generated

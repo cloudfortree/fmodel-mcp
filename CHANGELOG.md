@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0
+
+- Stacked local enhancements atop opt-in dynamic `trustSavedGameRoots` and multi-file `additionalFModelSettingsPaths` authorization (`SavedRootTrust.cs`), preserving RFC 8259 strict JSON validation, 128-bit file ID / handle-bound reparse checks, stream-bounded 16 MiB / 64 MiB settings budgets, single-file explicit mapping allowlisting, `configuredSettingsCount` in `fmodel_capabilities`, and checkpoint revocation across game, overlay, and mappings paths.
+- Added graceful Oodle library degradation (`InitializeOodleSafely` / `oodleLoadError`) so missing or invalid native DLLs do not block server startup or non-Oodle operations.
+- Added read-only additive/replacement in-memory `overlayDirectories` and `excludeSubdirectories` support, 64-bit layered overlay `ReadOrder`, atomic `(Order, Seq)` `PackageId`/optional-segment precedence, cross-container + optional-segment `ScanForPackageRefs`, deterministic deduplicated localization loading, cross-format IoStore package shadowing rejection, and structured `overlayMounts` diagnostics.
+- Hardened `CUE4Parse` (`90b49aa7e6e350efc5cc031fff69d8d06fbf9592:local-enhancements`) with overlay/priority determinism layered atop offline, read-only, input-confined MCP operation and encrypted `global.utoc` deferral.
+- Extended dual-host Windows PowerShell 5.1 / PowerShell 7 `Install-Mcp.ps1` with `-StageMetadata` / `-StageTag` isolation and version-scoped Authenticode / `-OodleSha256` verified `-OodleLibrary`, alongside opt-in `-TrustSavedGameRoots` and explicit `-MigrateLegacyRoots`.
+- Added `archive_changed` physical-source detection and provider-aware case sensitivity to `fmodel_compare_sessions`.
+
 ## 1.1.1
 
 - Fixed inline texture previews sending raw PNG bytes where MCP requires base64 text. Images now display correctly in MCP clients.

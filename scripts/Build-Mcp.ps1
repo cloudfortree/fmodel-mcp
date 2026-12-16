@@ -1,4 +1,4 @@
-param([switch]$SkipTests, [string]$PackagePath)
+param([switch]$SkipTests, [switch]$NoRestore, [string]$PackagePath)
 $ErrorActionPreference = 'Stop'
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 & (Join-Path $PSScriptRoot 'Initialize-Mcp.ps1')
@@ -6,8 +6,10 @@ $testProject = Join-Path $repoRoot 'FModel.Mcp.Tests/FModel.Mcp.Tests.csproj'
 $serverProject = Join-Path $repoRoot 'FModel.Mcp/FModel.Mcp.csproj'
 if (!$PackagePath) { $PackagePath = Join-Path $repoRoot '.packages' }
 $PackagePath = [IO.Path]::GetFullPath($PackagePath)
-& dotnet restore $testProject --packages $packagePath -p:CUE4PARSE_SKIP_NATIVE=true
-if ($LASTEXITCODE -ne 0) { throw 'MCP dependency restore failed.' }
+if (!$NoRestore) {
+    & dotnet restore $testProject --packages $PackagePath -p:CUE4PARSE_SKIP_NATIVE=true
+    if ($LASTEXITCODE -ne 0) { throw 'MCP dependency restore failed.' }
+}
 if (!$SkipTests) {
     & dotnet test $testProject --no-restore -c Release -m:1 -nr:false -p:CUE4PARSE_SKIP_NATIVE=true -clp:ErrorsOnly
     if ($LASTEXITCODE -ne 0) { throw 'MCP tests failed.' }
@@ -19,7 +21,9 @@ if (Test-Path -LiteralPath $outputPath) {
     if (!$resolved.StartsWith($allowed, [StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing unsafe publish-directory cleanup.' }
     Remove-Item -LiteralPath $resolved -Recurse -Force
 }
-& dotnet publish $serverProject -c Release -r win-x64 --self-contained true -o $outputPath -m:1 -nr:false -p:CUE4PARSE_SKIP_NATIVE=true -p:DebugType=None -p:DebugSymbols=false "-p:RestorePackagesPath=$PackagePath" -clp:ErrorsOnly
+$publishArgs = @('publish', $serverProject, '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true', '-o', $outputPath, '-m:1', '-nr:false', '-p:CUE4PARSE_SKIP_NATIVE=true', '-p:DebugType=None', '-p:DebugSymbols=false', "-p:RestorePackagesPath=$PackagePath", '-clp:ErrorsOnly')
+if ($NoRestore) { $publishArgs += '--no-restore' }
+& dotnet @publishArgs
 if ($LASTEXITCODE -ne 0) { throw 'MCP publish failed.' }
 & (Join-Path $PSScriptRoot 'Smoke-Mcp.ps1') -ServerPath (Join-Path $outputPath 'FModel.Mcp.exe')
 foreach ($name in @('Install-Mcp.ps1','Smoke-Mcp.ps1')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $outputPath }

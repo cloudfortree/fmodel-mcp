@@ -86,18 +86,20 @@ per-directory case sensitivity on Windows) and re-checks authorization at sessio
 so removed profiles are revoked unless the path is still covered by another active authorization rule
 (such as static `inputRoots`, a remaining parent or mappings cache directory in the same settings file, or
 another configured settings file).
-The server never modifies FModel's settings or downloads keys/mappings. Saved key values stay out of
+The server never modifies FModel's settings or downloads keys/mappings. Optional native Oodle libraries can
+be explicitly installed via `-OodleLibrary` (verified via Authenticode or `-OodleSha256`) into version-scoped
+directories; `oodleLoaded` and `oodleLoadError` report native library status while missing or invalid DLLs
+degrade gracefully to CUE4Parse's managed decompression. Saved key values stay out of
 model-facing responses. Cache mapping selection is automatic only for one matching file; ambiguous builds
 require an explicit choice. Unsaved UI selections are outside this integration.
 
 The parser is bootstrapped into the ignored `CUE4Parse/` directory. Bootstrap uses upstream revision
 `90b49aa7e6e350efc5cc031fff69d8d06fbf9592` with ZIP SHA-256
 `6E7C70D6E6A608F4954D58169FC2211788D7D6770DC950C41AC004E609A33625` and records an explicit integration
-profile stamp (`90b49aa7e6e350efc5cc031fff69d8d06fbf9592:upstream`) so branch integrations stay isolated.
-It verifies every anchor in memory before writing and fails if expected integration points are absent or
-unexpected non-upstream modifications are present.
+profile stamp (`90b49aa7e6e350efc5cc031fff69d8d06fbf9592:local-enhancements`) so branch integrations stay isolated.
+It verifies every anchor in memory before writing and fails if expected integration points are absent.
 
-Small, auditable integrations are applied by `scripts/Initialize-Mcp.ps1`:
+Auditable integrations applied by `scripts/Initialize-Mcp.ps1` (`local-enhancements` profile):
 
 1. `ExportSession.OutputPathValidator`: an optional callback applied before directory creation to every
    conversion output, including automatically queued dependencies. FModel's desktop behavior is unchanged
@@ -110,7 +112,11 @@ Small, auditable integrations are applied by `scripts/Initialize-Mcp.ps1`:
 3. Encrypted container lifecycle guards: defers encrypted `global.utoc` `IoGlobalData` initialization until
    matching keys are submitted, tracks and binds keys for plaintext-index / encrypted-content PAKs, and
    rebuilds `Files` when `PostMount()` unmounts archives.
-4. `Microsoft.Bcl.Memory` 11.0.0: natively referenced by the pinned CUE4Parse revision (`CUE4Parse.csproj`
+4. Overlay & priority determinism: `CustomReadOrder` + `MountSequence` enforced in `MountTo`, unified
+   `(Order, Seq)` ordering across `FileProviderDictionary` path lookups, atomic `ById` and `OptionalById`,
+   active-package + optional-segment cross-container `ScanForPackageRefs`, deterministic deduplicated
+   localization loading, resettable `AbstractFileProvider.ProjectName`, and public `ApkFileProvider.LoadInto`.
+5. `Microsoft.Bcl.Memory` 11.0.0: natively referenced by the pinned CUE4Parse revision (`CUE4Parse.csproj`
    and `Directory.Packages.props`, replacing the vulnerable transitive 9.0.0 version from
    [GHSA-73j8-2gch-69rq](https://github.com/advisories/GHSA-73j8-2gch-69rq)) and asserted during bootstrap.
 

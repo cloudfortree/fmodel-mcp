@@ -113,7 +113,7 @@ public sealed class SavedRootTrustTests : IAsyncLifetime
         var tools = CreateTools(opts);
         var caps = Data(await tools.Capabilities());
         Assert.False((bool)caps["trustSavedGameRoots"]!);
-        Assert.Equal("1.1.1", (string)caps["version"]!);
+        Assert.Equal("1.2.0", (string)caps["version"]!);
         Assert.Equal(1, (int)caps["configuredSettingsCount"]!);
         Assert.Null(caps["settingsPaths"]);
         Assert.Single((JArray)caps["effectiveInputRoots"]!);

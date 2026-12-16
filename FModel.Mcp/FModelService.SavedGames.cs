@@ -212,7 +212,7 @@ public sealed partial class FModelService
         return response;
     }
 
-    public async Task<object> OpenSavedGame(string selector, string? mappingsPath, bool readScriptData, CancellationToken ct)
+    public async Task<object> OpenSavedGame(string selector, string? mappingsPath, bool readScriptData, CancellationToken ct, string[]? overlayDirectories = null, string[]? excludeSubdirectories = null)
     {
         using var authScope = _paths.BeginAuthorizationScope();
         var games = ReadAllSavedGames(out _);
@@ -235,6 +235,8 @@ public sealed partial class FModelService
         else if (!saved.ExplicitMapping && saved.MappingCandidates.Length > 1)
             throw new InvalidOperationException("Several cached mappings match this game. Choose the correct build from mappingCandidates and pass mappingsPath; the server will not guess.");
         request.ReadScriptData = readScriptData;
+        request.OverlayDirectories = overlayDirectories;
+        request.ExcludeSubdirectories = excludeSubdirectories;
         return await OpenGameInternal(request, saved.ProfileFallback, saved.Warning, ct);
     }
 

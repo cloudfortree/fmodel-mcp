@@ -411,7 +411,61 @@ try {
         }
     }
 
-    Write-Host 'Installer checks passed: default static trustSavedGameRoots=false, opt-in -TrustSavedGameRoots, static+dynamic corrupt-JSON redaction, strict JSON boolean check, upfront 16-path cap, UTF-8/CJK paths, explicit -MigrateLegacyRoots, runtime parity, and dual-host PS 5.1 + PS 7 top-level array & invalid-UTF8 64 MiB budget checks.'
+    # 11. Local deployment staging (-StageMetadata / -StageTag) and version-scoped -OodleLibrary / -OodleSha256 verification.
+    $stageRoot = Join-Path $testRoot 'stage-oodle-install'
+    $stageCfgPath = Join-Path $stageRoot 'config.json'
+    $stageClientPath = Join-Path $stageRoot 'mcp-client.json'
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -PackagePath $package -InstallRoot $stageRoot -InputRoots $gameRoot -SkipRegistration
+    if ($LASTEXITCODE -ne 0) { throw 'Initial install for staging/Oodle test failed.' }
+
+    $fakeOodle = Join-Path $testRoot 'unsigned-oodle.dll'
+    [IO.File]::WriteAllBytes($fakeOodle, [byte[]](0x4D, 0x5A, 0x90, 0x00))
+    $fakeOodleHash = (Get-FileHash -LiteralPath $fakeOodle -Algorithm SHA256).Hash
+    $unsignedRes = Invoke-InstallerCapture @('-PackagePath', $package, '-InstallRoot', $stageRoot, '-OodleLibrary', $fakeOodle, '-SkipRegistration')
+    if ($unsignedRes.ExitCode -eq 0) { throw 'Unsigned OodleLibrary was accepted without -OodleSha256.' }
+
+    $badHashRes = Invoke-InstallerCapture @('-PackagePath', $package, '-InstallRoot', $stageRoot, '-OodleLibrary', $fakeOodle, '-OodleSha256', ('0' * 64), '-SkipRegistration')
+    if ($badHashRes.ExitCode -eq 0) { throw 'Mismatched -OodleSha256 was accepted.' }
+
+    $badTagRes = Invoke-InstallerCapture @('-PackagePath', $package, '-InstallRoot', $stageRoot, '-StageMetadata', '-StageTag', '../evil')
+    if ($badTagRes.ExitCode -eq 0) { throw 'Invalid -StageTag was accepted.' }
+
+    $liveBeforeStage = [IO.File]::ReadAllBytes($stageCfgPath)
+    $liveClientBeforeStage = [IO.File]::ReadAllBytes($stageClientPath)
+    # Pass an intentionally nonexistent -CodexPath WITHOUT -SkipRegistration to prove -StageMetadata forces registration skip, and verify default Inputs folder is not created.
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -PackagePath $package -InstallRoot $stageRoot -StageMetadata -CodexPath (Join-Path $testRoot 'nonexistent-codex.exe') -OodleLibrary $fakeOodle -OodleSha256 $fakeOodleHash.ToLowerInvariant()
+    if ($LASTEXITCODE -ne 0) { throw '-StageMetadata without -SkipRegistration and with -OodleLibrary failed.' }
+    if (![string]::Equals([Convert]::ToBase64String($liveBeforeStage), [Convert]::ToBase64String([IO.File]::ReadAllBytes($stageCfgPath)), [StringComparison]::Ordinal)) { throw '-StageMetadata mutated live config.json.' }
+    if (![string]::Equals([Convert]::ToBase64String($liveClientBeforeStage), [Convert]::ToBase64String([IO.File]::ReadAllBytes($stageClientPath)), [StringComparison]::Ordinal)) { throw '-StageMetadata mutated live mcp-client.json.' }
+    if (Test-Path -LiteralPath (Join-Path $stageRoot 'oodle-data-shared.dll')) { throw '-StageMetadata wrote a shared root oodle-data-shared.dll instead of a version-scoped copy.' }
+    if (Test-Path -LiteralPath (Join-Path $stageRoot 'Inputs')) { throw '-StageMetadata unexpectedly created default Inputs directory.' }
+    $stagedCfg = Read-Utf8Json ($stageCfgPath + '.staged')
+    $stagedClient = Read-Utf8Json ($stageClientPath + '.staged')
+    if (!$stagedCfg.oodleLibrary -or !(Test-Path -LiteralPath $stagedCfg.oodleLibrary -PathType Leaf)) { throw 'Staged version-scoped Oodle DLL was not created.' }
+    if (!$stagedCfg.oodleLibrary.Contains('\versions\')) { throw 'Staged OodleLibrary was not placed inside a version-scoped directory.' }
+    if (![string]::Equals($stagedClient.mcpServers.fmodel.args[1], ($stageCfgPath + '.staged'), [StringComparison]::Ordinal)) { throw 'Staged client config did not point args to staged config.' }
+    if (![string]::Equals($stagedClient.mcpServers.fmodel.stagedConfigPath, ($stageCfgPath + '.staged'), [StringComparison]::Ordinal)) { throw 'Staged client config missing stagedConfigPath.' }
+    if (![string]::Equals($stagedClient.mcpServers.fmodel.promotionConfigPath, $stageCfgPath, [StringComparison]::Ordinal)) { throw 'Staged client config missing promotionConfigPath.' }
+    if (![string]::Equals($stagedClient.mcpServers.fmodel.promotionArgs[1], $stageCfgPath, [StringComparison]::Ordinal)) { throw 'Staged client config missing promotionArgs pointing to live config.' }
+
+    # -StageTag writes isolated .<tag>.staged files without touching default .staged or live files.
+    $defaultStagedBeforeTag = [IO.File]::ReadAllBytes($stageCfgPath + '.staged')
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -PackagePath $package -InstallRoot $stageRoot -StageMetadata -StageTag 'runA123' -SkipRegistration
+    if ($LASTEXITCODE -ne 0) { throw '-StageMetadata -StageTag runA123 failed.' }
+    if (![string]::Equals([Convert]::ToBase64String($liveBeforeStage), [Convert]::ToBase64String([IO.File]::ReadAllBytes($stageCfgPath)), [StringComparison]::Ordinal)) { throw '-StageTag mutated live config.json.' }
+    if (![string]::Equals([Convert]::ToBase64String($defaultStagedBeforeTag), [Convert]::ToBase64String([IO.File]::ReadAllBytes($stageCfgPath + '.staged')), [StringComparison]::Ordinal)) { throw '-StageTag mutated default .staged file.' }
+    $taggedClient = Read-Utf8Json ($stageClientPath + '.runA123.staged')
+    if (![string]::Equals($taggedClient.mcpServers.fmodel.stagedConfigPath, ($stageCfgPath + '.runA123.staged'), [StringComparison]::Ordinal)) { throw '-StageTag client stagedConfigPath mismatch.' }
+    if (![string]::Equals($taggedClient.mcpServers.fmodel.args[1], ($stageCfgPath + '.runA123.staged'), [StringComparison]::Ordinal)) { throw '-StageTag client args --config mismatch.' }
+    if (![string]::Equals($taggedClient.mcpServers.fmodel.promotionConfigPath, $stageCfgPath, [StringComparison]::Ordinal)) { throw '-StageTag client promotionConfigPath mismatch.' }
+
+    # Normal verified -OodleLibrary install writes version-scoped Oodle DLL cleanly.
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -PackagePath $package -InstallRoot $stageRoot -OodleLibrary $fakeOodle -OodleSha256 $fakeOodleHash -SkipRegistration
+    if ($LASTEXITCODE -ne 0) { throw 'Verified -OodleLibrary with matching -OodleSha256 failed.' }
+    $liveWithOodle = Read-Utf8Json $stageCfgPath
+    if (!$liveWithOodle.oodleLibrary.Contains('\versions\')) { throw 'Normal install did not place OodleLibrary in a version-scoped directory.' }
+
+    Write-Host 'Installer checks passed: default static trustSavedGameRoots=false, opt-in -TrustSavedGameRoots, static+dynamic corrupt-JSON redaction, strict JSON boolean check, upfront 16-path cap, UTF-8/CJK paths, explicit -MigrateLegacyRoots, runtime parity, dual-host PS 5.1 + PS 7 top-level array & invalid-UTF8 64 MiB budget checks, -StageMetadata/-StageTag isolation, and version-scoped -OodleLibrary verification.'
 } finally {
     $resolved = [IO.Path]::GetFullPath($testRoot)
     $allowed = [IO.Path]::GetFullPath((Join-Path $repoRoot 'artifacts')) + [IO.Path]::DirectorySeparatorChar

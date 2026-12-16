@@ -6,7 +6,7 @@ using System.ComponentModel;
 
 namespace FModel.Mcp;
 
-public sealed class OpenGameOptions
+public sealed partial class OpenGameOptions
 {
     [Description("Absolute OS directory under configured inputRoots, containing the game's archives or loose packages.")]
     public required string Directory { get; set; }
@@ -49,7 +49,7 @@ public sealed class ExportRequest
     public bool IncludeStreamingLevels { get; set; }
 }
 
-internal sealed class GameSession(string id, string directory, AbstractVfsFileProvider provider)
+internal sealed partial class GameSession(string id, string directory, AbstractVfsFileProvider provider)
 {
     public string Id { get; } = id;
     public string Directory { get; } = directory;
@@ -61,7 +61,7 @@ internal sealed class GameSession(string id, string directory, AbstractVfsFilePr
     public string? ProfileWarning { get; init; }
     public GameFile[] Files { get; set; } = [];
     public FAssetRegistryState? Registry { get; set; }
-    public void RefreshFiles() => Files = Provider.Files.Values.OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase).ToArray();
+    public void RefreshFiles() => Files = Provider.Files.Values.DistinctBy(f => f.Path, Provider.PathComparer).OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase).ToArray();
 }
 
 public sealed record AssetInfo(string Path, long Size, string Extension, bool IsPackage, bool Encrypted, string Compression, string? Archive);

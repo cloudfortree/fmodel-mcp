@@ -52,7 +52,8 @@ public sealed partial class FModelService
 
     public Task<object> Statistics(string id, string prefix, int offset, int limit, CancellationToken ct) => InSession(id, s =>
     {
-        var files = s.Files.Where(f => Prefix(f.Path, prefix)).ToArray();
+        var comparison = PathComparison(s);
+        var files = s.Files.Where(f => Prefix(f.Path, prefix, comparison)).ToArray();
         return new { totalFiles = files.Length, packages = files.Count(f => f.IsUePackage), totalUncompressedBytes = files.Sum(f => f.Size),
             extensions = Paginate(files.GroupBy(f => f.Extension).OrderByDescending(g => g.Count()).Select(g => new
             { extension = g.Key, count = g.Count(), bytes = g.Sum(f => f.Size) }).ToArray(), offset, limit) };

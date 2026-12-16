@@ -771,13 +771,18 @@ public sealed partial class FModelService
 {
     private bool IsSessionCurrentlyAuthorizedInCurrentScope(GameSession session) =>
         _paths.IsAllowed(session.Directory, directory: true) &&
+        session.OverlayDirectories.All(o => _paths.IsAllowed(o, directory: true)) &&
         (session.MappingsPath is null || _paths.IsAllowed(session.MappingsPath, directory: false));
 
-    private void VerifyPathsStillAuthorized(string directory, string? mappingsPath)
+    private void VerifyPathsStillAuthorized(string directory, string? mappingsPath) =>
+        VerifyPathsStillAuthorized(directory, [], mappingsPath);
+
+    private void VerifyPathsStillAuthorized(string directory, string[] overlayDirs, string? mappingsPath)
     {
         using (_paths.BeginAuthorizationScope(reuseExisting: false))
         {
             _paths.Input(directory, directory: true);
+            foreach (var overlay in overlayDirs) _paths.Input(overlay, directory: true);
             if (mappingsPath is not null) _paths.Input(mappingsPath, directory: false);
         }
     }
@@ -790,7 +795,7 @@ public sealed partial class FModelService
         }
 
         RevokeSessionLocked(session);
-        throw new InvalidOperationException("Session authorization has been revoked because its game directory or mappings path is no longer allowed. The session has been closed.");
+        throw new InvalidOperationException("Session authorization has been revoked because its game directory, overlay directory, or mappings path is no longer allowed. The session has been closed.");
     }
 
     private void RevokeSessionLocked(GameSession session)

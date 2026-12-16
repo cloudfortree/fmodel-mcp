@@ -6,14 +6,21 @@ param(
     [string[]]$InputRoots,
     [string[]]$MigrateLegacyRoots,
     [string]$OutputRoot,
+    [string]$OodleLibrary,
+    [string]$OodleSha256,
     [string]$CodexPath,
     [switch]$ImportFModel,
     [switch]$TrustSavedGameRoots,
     [string]$FModelSettingsPath,
     [string[]]$AdditionalFModelSettingsPaths,
+    [switch]$StageMetadata,
+    [string]$StageTag,
     [switch]$SkipRegistration
 )
 $ErrorActionPreference = 'Stop'
+if ($StageTag -and ($StageTag -notmatch '^[A-Za-z0-9._-]{1,64}$')) {
+    throw 'StageTag must be 1..64 ASCII letters, digits, dots, underscores, or hyphens.'
+}
 if (!$PackagePath) { $PackagePath = $PSScriptRoot }
 if (!$InstallRoot) { $InstallRoot = Join-Path $env:LOCALAPPDATA 'FModelMcp' }
 if ([Environment]::OSVersion.Platform -ne 'Win32NT' -or ![Environment]::Is64BitOperatingSystem) {
@@ -27,6 +34,10 @@ if ($InstallRoot.TrimEnd('\', '/') -eq $PackagePath.TrimEnd('\', '/') -or
 }
 if (!(Test-Path -LiteralPath (Join-Path $PackagePath 'FModel.Mcp.exe'))) {
     throw 'Run the installer from an extracted release, or pass -PackagePath pointing to the complete published directory.'
+}
+# Staging must never alter live Codex registrations or live configuration/binaries.
+if ($StageMetadata) {
+    $SkipRegistration = $true
 }
 if (!$SkipRegistration) {
     if (!$CodexPath) {
@@ -1066,6 +1077,28 @@ if ($PSBoundParameters.ContainsKey('OutputRoot')) {
     Set-ConfigJsonProperty $config 'outputRoot' $resolvedOutput
     $configChanged = $true
 }
+$verifiedOodleSource = $null
+$verifiedOodleHash = $null
+if ($PSBoundParameters.ContainsKey('OodleLibrary')) {
+    if (!(Test-IsAbsolutePath $OodleLibrary)) { throw 'OodleLibrary must be an absolute path to a trusted DLL.' }
+    $resolvedOodle = [IO.Path]::GetFullPath($OodleLibrary)
+    if (!(Test-Path -LiteralPath $resolvedOodle -PathType Leaf)) { throw "OodleLibrary file does not exist: $resolvedOodle" }
+    Test-NoReparsePoint $resolvedOodle
+    $actualHash = (Get-FileHash -LiteralPath $resolvedOodle -Algorithm SHA256).Hash
+    if ($OodleSha256) {
+        if ($OodleSha256 -notmatch '^[0-9A-Fa-f]{64}$') { throw 'OodleSha256 must be 64 hexadecimal digits.' }
+        if (![string]::Equals($actualHash, $OodleSha256, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "OodleLibrary SHA-256 mismatch: expected $($OodleSha256.ToUpperInvariant()), got $actualHash."
+        }
+    } else {
+        $sig = Get-AuthenticodeSignature -LiteralPath $resolvedOodle
+        if ($sig.Status -ne 'Valid') {
+            throw "Refusing unsigned Oodle DLL '$resolvedOodle' (status=$($sig.Status)) without explicit -OodleSha256 verification."
+        }
+    }
+    $verifiedOodleSource = $resolvedOodle
+    $verifiedOodleHash = $actualHash
+}
 if ($PSBoundParameters.ContainsKey('AdditionalFModelSettingsPaths')) {
     $rawAdditional = @($AdditionalFModelSettingsPaths)
     if ($rawAdditional.Count -gt 16) {
@@ -1264,7 +1297,7 @@ if (!$PSBoundParameters.ContainsKey('InputRoots')) {
             }
         }
         if ($keptRoots.Count -eq 0) {
-            New-Item -ItemType Directory -Path $defaultInputsDir -Force | Out-Null
+            if (!$StageMetadata) { New-Item -ItemType Directory -Path $defaultInputsDir -Force | Out-Null }
             $keptRoots = @($defaultInputsDir)
         }
         foreach ($rem in $keptRoots) {
@@ -1294,7 +1327,7 @@ Test-NoReparsePoint $InstallRoot
 $finalInputRootsProp = Get-ConfigJsonProperty $config 'inputRoots'
 $finalInputRoots = if ($null -ne $finalInputRootsProp -and $null -ne $finalInputRootsProp.Value) { @($finalInputRootsProp.Value) } else { @() }
 $finalNormalizedRoots = @($finalInputRoots | ForEach-Object { Normalize-ComparisonPath ([string]$_) $configBaseDir } | Where-Object { $null -ne $_ })
-if (Test-PathListContains $finalNormalizedRoots $defaultInputsDir $true) {
+if ((!$StageMetadata) -and (Test-PathListContains $finalNormalizedRoots $defaultInputsDir $true)) {
     New-Item -ItemType Directory -Path $defaultInputsDir -Force | Out-Null
 }
 # Each installation gets a new directory so a running server cannot leave an update half-copied.
@@ -1304,28 +1337,63 @@ $installId = $version + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
 $destination = Join-Path $InstallRoot ('versions/' + $installId)
 New-Item -ItemType Directory -Path $destination -Force | Out-Null
 Get-ChildItem -LiteralPath $PackagePath -Force | Copy-Item -Destination $destination -Recurse
+
+# Place verified Oodle DLL in the version-scoped directory so staging/updates never overwrite another version's live DLL.
+if ($verifiedOodleSource) {
+    $localOodle = Join-Path $destination 'oodle-data-shared.dll'
+    Test-NoReparsePoint $localOodle
+    Copy-Item -LiteralPath $verifiedOodleSource -Destination $localOodle -Force
+    Test-NoReparsePoint $localOodle
+    $copiedHash = (Get-FileHash -LiteralPath $localOodle -Algorithm SHA256).Hash
+    if (![string]::Equals($copiedHash, $verifiedOodleHash, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Copied OodleLibrary SHA-256 verification failed: expected $verifiedOodleHash, got $copiedHash."
+    }
+    Set-ConfigJsonProperty $config 'oodleLibrary' $localOodle
+    $configChanged = $true
+}
+
 $executable = Join-Path $destination 'FModel.Mcp.exe'
 # Validate the copied package before changing the user's configuration or client registration.
 & (Join-Path $destination 'Smoke-Mcp.ps1') -ServerPath $executable
 $clientPath = Join-Path $InstallRoot 'mcp-client.json'
-if ($configChanged) {
-    # Smoke-test a temporary config in InstallRoot BEFORE replacing live config.json.
-    $tempConfigPath = $configPath + '.' + $installId + '.tmp'
-    try {
-        [IO.File]::WriteAllText($tempConfigPath, ($config | ConvertTo-Json -Depth 20), [Text.UTF8Encoding]::new($false))
-        & (Join-Path $destination 'Smoke-Mcp.ps1') -ServerPath $executable -ConfigPath $tempConfigPath
-        if ($existingConfig) {
-            Copy-Item -LiteralPath $configPath -Destination ($configPath + '.' + $installId + '.bak')
+$stageSuffix = if ($StageTag) { ".$StageTag.staged" } else { '.staged' }
+if ($StageMetadata) {
+    $stagedConfigPath = $configPath + $stageSuffix
+    $stagedClientPath = $clientPath + $stageSuffix
+    [IO.File]::WriteAllText($stagedConfigPath, ($config | ConvertTo-Json -Depth 20), [Text.UTF8Encoding]::new($false))
+    & (Join-Path $destination 'Smoke-Mcp.ps1') -ServerPath $executable -ConfigPath $stagedConfigPath
+    $stagedClient = @{
+        mcpServers = @{
+            fmodel = @{
+                command = $executable
+                args = @('--config', $stagedConfigPath)
+                stagedConfigPath = $stagedConfigPath
+                promotionConfigPath = $configPath
+                promotionArgs = @('--config', $configPath)
+            }
         }
-        Move-Item -LiteralPath $tempConfigPath -Destination $configPath -Force
-    } finally {
-        if (Test-Path -LiteralPath $tempConfigPath) { Remove-Item -LiteralPath $tempConfigPath -Force }
     }
+    [IO.File]::WriteAllText($stagedClientPath, ($stagedClient | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
 } else {
-    & (Join-Path $destination 'Smoke-Mcp.ps1') -ServerPath $executable -ConfigPath $configPath
+    if ($configChanged) {
+        # Smoke-test a temporary config in InstallRoot BEFORE replacing live config.json.
+        $tempConfigPath = $configPath + '.' + $installId + '.tmp'
+        try {
+            [IO.File]::WriteAllText($tempConfigPath, ($config | ConvertTo-Json -Depth 20), [Text.UTF8Encoding]::new($false))
+            & (Join-Path $destination 'Smoke-Mcp.ps1') -ServerPath $executable -ConfigPath $tempConfigPath
+            if ($existingConfig) {
+                Copy-Item -LiteralPath $configPath -Destination ($configPath + '.' + $installId + '.bak')
+            }
+            Move-Item -LiteralPath $tempConfigPath -Destination $configPath -Force
+        } finally {
+            if (Test-Path -LiteralPath $tempConfigPath) { Remove-Item -LiteralPath $tempConfigPath -Force }
+        }
+    } else {
+        & (Join-Path $destination 'Smoke-Mcp.ps1') -ServerPath $executable -ConfigPath $configPath
+    }
+    $client = @{ mcpServers = @{ fmodel = @{ command = $executable; args = @('--config', $configPath) } } }
+    [IO.File]::WriteAllText($clientPath, ($client | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
 }
-$client = @{ mcpServers = @{ fmodel = @{ command = $executable; args = @('--config', $configPath) } } }
-[IO.File]::WriteAllText($clientPath, ($client | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
 if (!$SkipRegistration) {
     & $CodexPath mcp add fmodel -- $executable --config $configPath
     if ($LASTEXITCODE -ne 0) { throw 'Files were installed, but Codex registration failed. Use mcp-client.json for manual registration.' }
@@ -1334,5 +1402,9 @@ if (!$SkipRegistration) {
 }
 Write-Host "Installed FModel MCP $version at $destination"
 Write-Host "Game folders and export settings: $configPath"
-Write-Host 'Restart the fmodel server in Settings > MCP servers, or restart the desktop app, to load its tools.'
-Write-Host 'To uninstall the registration: codex mcp remove fmodel. Installed files and exports are retained.'
+if ($StageMetadata) {
+    Write-Host "Staged metadata written to $stagedConfigPath and $stagedClientPath; live config, DLL, and Codex registration were not modified."
+} else {
+    Write-Host 'Restart the fmodel server in Settings > MCP servers, or restart the desktop app, to load its tools.'
+    Write-Host 'To uninstall the registration: codex mcp remove fmodel. Installed files and exports are retained.'
+}

@@ -128,7 +128,7 @@ Additional saved-profile commands:
 | Tool | Arguments and behavior |
 | --- | --- |
 | `fmodel_list_saved_games` | Optional `selector` (name or directory), `offset`/`limit` (game pagination), `candidateOffset`/`candidateLimit` (mapping candidate pagination). Returns saved names, directories, selected profile, access status (`allowed`, `directoryAllowed`, `mappingAllowed`, and `trustSavedGameRoots` across primary and `additionalFModelSettingsPaths`), configured `settingsPaths`, `settingsWarnings`, resolved/fallback engine profiles, local mapping candidates (`mappingCandidateCount`, `mappingOverflow`, `mappingCandidatesOmitted`, `nextCandidateOffset`, `candidateBudgetExceeded`), saved key counts and `savedKeysValid`, plus top-level `totalGames`, `nextOffset`, and `responseTruncated`. Requires `fmodelSettingsPath` or `additionalFModelSettingsPaths`. |
-| `fmodel_open_saved_game` | Optional `selector` (name or directory; empty = last saved selection), `mappingsPath`, `readScriptData` (default true). Returns an ordinary session handle for all asset tools. |
+| `fmodel_open_saved_game` | Optional `selector` (name or directory; empty = last saved selection), `mappingsPath`, `readScriptData` (default true), `overlayDirectories`, `excludeSubdirectories`. Overlays are read-only additive/replacement only (patch deletion markers are not applied; cross-format non-IoStore package overrides over IoStore packages are rejected). Returns an ordinary session handle for all asset tools. |
 
 All tool names start with `fmodel_`. Read/list operations expose `readOnlyHint`; state-changing calls
 are marked nondestructive. Tools do not send messages or make network requests.
@@ -137,7 +137,7 @@ are marked nondestructive. Tools do not send messages or make network requests.
 | --- | --- |
 | `capabilities` | Server purpose, access roots (`inputRoots`, and `effectiveInputRoots` which matches static `inputRoots` unless `trustSavedGameRoots=true`), `configuredSettingsCount`, limits, codec availability, limitations. |
 | `list_options` | Enumerated `category`, substring `filter`, `offset`, `limit`. |
-| `open_game` | `options`: required `directory`, `game`; optional mappings, keys, platform, version overrides, parser flags. |
+| `open_game` | `options`: required `directory`, `game`; optional mappings, keys, platform, version overrides, parser flags, `overlayDirectories`, `excludeSubdirectories`. |
 | `list_sessions` | IDs and directories of open sessions. |
 | `session_info` | Profile, provider, files, mounted/unloaded archives, missing key GUIDs, mappings, culture, registry/global-data state. |
 | `close_game` | Release a `sessionId`; rejects active export jobs. |
@@ -151,7 +151,7 @@ are marked nondestructive. Tools do not send messages or make network requests.
 | `read_file` | Bounded virtual-file bytes: `encoding=utf8/utf16/base64/hex`, byte `offset` and `count`. |
 | `inspect_package` | `section=summary/exports/imports/names`; export indexes are zero-based. |
 | `get_properties` | `objectName` or `exportIndex`; optional RFC6901 `pointer`; page object fields/array elements. |
-| `find_references` | `direction=dependencies` for outgoing imports or `referencers` for IoStore container imports. |
+| `find_references` | `direction=dependencies` for outgoing imports (including optional segment realms for IoStore packages) or `referencers` for IoStore container imports (including optional segments). |
 | `load_registry` | Parse a virtual `AssetRegistry.bin` `path` into the session. |
 | `search_registry` | Object-path `query`, `className` substring, optional `includeTags`. |
 | `load_localization` | Set active `culture`, e.g. `en`, `de`, `pt-BR`. |
@@ -163,7 +163,7 @@ are marked nondestructive. Tools do not send messages or make network requests.
 | `job_results` | Paginated per-requested-asset `success`, `files`, and error/skip notes. |
 | `cancel_job` | Cooperative cancellation; existing files remain. |
 | `read_output` | Completed job's `relativePath` (default `manifest.json`), `utf8/base64`, byte offsets. |
-| `compare_sessions` | Added/removed/metadata-changed paths between `leftSessionId` and `rightSessionId`; optional prefix. |
+| `compare_sessions` | Added/removed/metadata-changed/`archive_changed` paths between `leftSessionId` and `rightSessionId` (respecting case-sensitive providers; base paths compare relative to `directory` while overlay paths include the normalized overlay root directory so swapping overlay roots reports `archive_changed` even with identical filenames/sizes); optional prefix. |
 | `decompile_blueprint` | Approximate C++-like pseudocode; requires `readScriptData=true`; paginated lines. |
 | `inspect_data_file` | Parse `format=locres/locmeta/binaryConfig`; optional pointer and pagination. |
 | `statistics` | File/package/byte totals and extension groups under a prefix. |
